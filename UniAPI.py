@@ -68,16 +68,21 @@ class UniAPI(object):
         success = True
         failedProps = []
         if resData["http_code"] == 200:
+            detail = resData.get("detail") or {}
             for prop in property_data:
                 if prop == "entityID":
                     continue
                 if prop == "token":
                     continue
-                if property_data[prop] != resData["detail"][prop]:
+                # The API can echo numbers back as ints even when we sent a
+                # string. Compare textually so "50" and 50 are not a conflict.
+                expected = str(property_data[prop]).strip()
+                actual   = str(detail.get(prop, "")).strip()
+                if expected != actual:
                     success = False
                     failedProps.append(prop)
-            resData["detail"]["failedProps"] = failedProps
-            return resData["detail"]
+            detail["failedProps"] = failedProps
+            return detail
 
         return None
 
@@ -171,7 +176,7 @@ class UniAPI(object):
             "token": self.token,
             "_SQLDEBUG": ""
         }
-        r = self.do_get(self.baseurl + "uniappapi/get_related_entity_data", data, 200)
+        r = self.do_get(self.baseurl + "uniappapi/get_related_entity_data", data, 30)
         resData = json.loads(r)
         if resData["http_code"] == 200:
             return resData["detail"]

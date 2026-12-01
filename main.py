@@ -145,6 +145,9 @@ DEBUG_CON_RE = re.compile(r"^DEBUG_CON$",        re.IGNORECASE)
 SBSS_SETGROUP_ID  = "23"
 SBSS_BARCODE_PROP = "SuborderClientBarcodeshoeByShoe"
 SBSS_COUNT_PROP   = "SuborderCompletedShoeCount"
+SBSS_MAX_ATTEMPTS = 120          # ~1 hour of 30s retries before giving up
+SBSS_MAX_WRITE_RETRIES = 3       # re-read/re-write attempts when another PC wins a race
+SBSS_STATE_TTL = 60              # re-validate a cached order this often before rejecting
 
 FINISHING_PHASE        = "97"    # UnitProductionPhase value meaning Finishing
 BATCH_COMPLETE_PHASE   = "307"   # UnitProductionPhase value meaning Batch Complete
@@ -707,8 +710,13 @@ class ScannerApp(tk.Tk):
         self._clear_mode = False                # CLEAR barcode mode active
         self._pending_clear_scan = None         # scan awaiting YES/NO removal
         self._sbss_queue = queue.Queue()        # serialises SBSS attempts (FIFO)
-        self._sbss_in_flight = set()            # scan ids currently being attempted
-        self._sbss_in_flight_lock = threading.Lock()
+        self._sbss_scheduled = set()            # scan ids queued or currently being attempted
+        self._sbss_terminal = set()             # scan ids already finished (ok/fail)
+        self._sbss_state = {}                   # barcode -> cached entity/qty/count state
+        self._sbss_barcode_locks = {}           # barcode -> lock used while resolving/reserving
+        self._sbss_batch_done = set()           # entity ids whose finishing batch was completed
+        self._sbss_lock = threading.RLock()     # protects the SBSS state above
+        self._data_lock = threading.RLock()     # protects scanner_data.json mutations
 
         self._import_buffer = ""   # accumulates keystrokes for global IMPORT catch
         self._login_barcode_buffer = ""   # accumulates keystrokes on login screen
@@ -1269,7 +1277,8 @@ class ScannerApp(tk.Tk):
             pass
 
     def _refresh_pending_label(self):
-        n = sum(1 for s in self.data.get("scans", []) if s.get("result") == "pending")
+        with self._data_lock:
+            n = sum(1 for s in self.data.get("scans", []) if s.get("result") == "pending")
         self._pending_lbl.config(text=f"⟳ {n} pending retry" if n else "")
 
     # ── Global key capture ────────────────────────────────────────────────────
@@ -1794,73 +1803,357 @@ class ScannerApp(tk.Tk):
         self._scan_msg.config(text=f"Looking up {raw}…", fg=TEXT_DIM)
         threading.Thread(target=self._process_sbss_scan, args=(raw,), daemon=True).start()
 
+    # ── SBSS cache / local reservation helpers ────────────────────────────────
+    @staticmethod
+    def _sbss_today():
+        return datetime.now().strftime("%Y%m%d")
+
+    def _sbss_barcode_lock(self, barcode):
+        """One lock per barcode so a burst of scans serialises resolution/reservation."""
+        with self._sbss_lock:
+            lock = self._sbss_barcode_locks.get(barcode)
+            if lock is None:
+                lock = threading.RLock()
+                self._sbss_barcode_locks[barcode] = lock
+            return lock
+
+    @staticmethod
+    def _sbss_parse_entity_ids(response):
+        if isinstance(response, dict) and "list" in response:
+            ids = [str(e).strip() for e in response["list"] if str(e).strip()]
+        elif isinstance(response, dict):
+            eid = str(response.get("id") or response.get("entityID") or "").strip()
+            ids = [eid] if eid else []
+        elif response:
+            ids = [str(response).strip()]
+        else:
+            ids = []
+        return [e for e in ids if e]
+
+    @staticmethod
+    def _sbss_parse_props(props):
+        try:
+            count = int(props.get(SBSS_COUNT_PROP) or 0)
+        except (ValueError, TypeError):
+            count = 0
+        try:
+            qty = int(props.get("OrderLineQty") or 0)
+        except (ValueError, TypeError):
+            qty = 0
+        return count, qty
+
+    @staticmethod
+    def _sbss_values_match(actual, expected):
+        try:
+            return int(actual) == int(expected)
+        except (ValueError, TypeError):
+            return str(actual).strip() == str(expected).strip()
+
+    def _sbss_fetch_state(self, barcode):
+        """Look up the order and prime the local qty/count cache."""
+        if not self.api:
+            return None
+        try:
+            response = self.api.get_entity_id_from_unique_property_value(
+                SBSS_SETGROUP_ID, SBSS_BARCODE_PROP, barcode)
+        except Exception as e:
+            log.warning(f"SBSS: pre-resolve lookup failed for '{barcode}': {e}")
+            return None
+
+        entity_ids = self._sbss_parse_entity_ids(response)
+        if not entity_ids:
+            return None
+
+        entities = {}
+        complete = True
+        try:
+            for entity_id in entity_ids:
+                props = self.api.get_entity_property(
+                    entity_id, [[SBSS_COUNT_PROP, "view"], ["OrderLineQty", "view"]])
+                if props is False or props is None:
+                    complete = False
+                    continue
+                count, qty = self._sbss_parse_props(props)
+                entities[entity_id] = {"committed": count, "qty": qty}
+        except Exception as e:
+            complete = False
+            log.warning(f"SBSS: pre-resolve properties failed for '{barcode}': {e}")
+
+        if not entities:
+            return None
+        return {
+            "date":       self._sbss_today(),
+            "resolved":   True,
+            "complete":   complete,
+            "entity_ids": entity_ids,
+            "entities":   entities,
+            "updated_at": time.monotonic(),
+        }
+
+    def _sbss_get_state(self, barcode, resolve=True):
+        today = self._sbss_today()
+        with self._sbss_lock:
+            state = self._sbss_state.get(barcode)
+            if state and state.get("date") == today:
+                return state
+
+        if not resolve:
+            return None
+
+        with self._sbss_barcode_lock(barcode):
+            with self._sbss_lock:
+                state = self._sbss_state.get(barcode)
+                if state and state.get("date") == today:
+                    return state
+
+            state = self._sbss_fetch_state(barcode)
+            if state is None:
+                # Let the scan through; the worker will resolve it and update
+                # this state on its first successful attempt.
+                state = {
+                    "date":       today,
+                    "resolved":   False,
+                    "complete":   False,
+                    "entity_ids": [],
+                    "entities":   {},
+                    "updated_at": time.monotonic(),
+                }
+                log.warning(f"SBSS: could not pre-resolve '{barcode}' — queueing without local cap")
+            with self._sbss_lock:
+                self._sbss_state[barcode] = state
+            return state
+
+    def _sbss_set_entities(self, barcode, entity_ids):
+        today = self._sbss_today()
+        with self._sbss_lock:
+            state = self._sbss_state.get(barcode)
+            if not state or state.get("date") != today:
+                state = {
+                    "date":       today,
+                    "resolved":   True,
+                    "complete":   False,
+                    "entity_ids": [],
+                    "entities":   {},
+                    "updated_at": time.monotonic(),
+                }
+                self._sbss_state[barcode] = state
+            state["entity_ids"] = list(dict.fromkeys(entity_ids))
+            state["resolved"] = True
+            state["complete"] = bool(state["entity_ids"]) and all(
+                e in state["entities"] for e in state["entity_ids"])
+            state["updated_at"] = time.monotonic()
+
+    def _sbss_note_entity(self, barcode, entity_id, count, qty):
+        """Record the latest server count/qty for an entity in the local cache."""
+        today = self._sbss_today()
+        with self._sbss_lock:
+            state = self._sbss_state.get(barcode)
+            if not state or state.get("date") != today:
+                state = {
+                    "date":       today,
+                    "resolved":   True,
+                    "complete":   False,
+                    "entity_ids": [],
+                    "entities":   {},
+                    "updated_at": time.monotonic(),
+                }
+                self._sbss_state[barcode] = state
+            if entity_id not in state["entity_ids"]:
+                state["entity_ids"].append(entity_id)
+            ent = state["entities"].setdefault(entity_id, {"committed": 0, "qty": 0})
+            # Never let a stale/low read move the local counter backwards.
+            ent["committed"] = max(int(ent.get("committed") or 0), int(count or 0))
+            if qty and int(qty) > 0:
+                ent["qty"] = int(qty)
+            elif not ent.get("qty"):
+                ent["qty"] = int(qty or 0)
+            state["resolved"] = True
+            state["complete"] = bool(state["entity_ids"]) and all(
+                e in state["entities"] for e in state["entity_ids"])
+            state["updated_at"] = time.monotonic()
+
+    def _sbss_pending_count(self, barcode):
+        with self._data_lock:
+            scans = list(self.data.get("scans", []))
+        ids = {s.get("id") for s in scans
+               if s.get("type") == "sbss"
+               and s.get("batch_id") == barcode
+               and s.get("result") == "pending"}
+        return len(ids)
+
+    def _sbss_refresh_state(self, barcode):
+        """Force a server re-read of the order (used before rejecting a scan)."""
+        state = self._sbss_fetch_state(barcode)
+        if state is None:
+            with self._sbss_lock:
+                return self._sbss_state.get(barcode)
+        with self._sbss_lock:
+            self._sbss_state[barcode] = state
+        return state
+
+    def _sbss_capacity(self, barcode, state):
+        """Return (allowed, detail). Uses committed server count + local pending scans."""
+        if not state or not state.get("resolved") or not state.get("complete"):
+            return True, ""
+
+        with self._sbss_lock:
+            entities = list((state.get("entities") or {}).values())
+            total_qty = 0
+            total_committed = 0
+            unlimited = False
+            for ent in entities:
+                qty = int(ent.get("qty") or 0)
+                committed = int(ent.get("committed") or 0)
+                if qty <= 0:
+                    unlimited = True
+                    continue
+                total_qty += qty
+                total_committed += min(max(committed, 0), qty)
+
+        if unlimited and total_qty == 0:
+            return True, ""
+        if unlimited:
+            # An entity with no known qty may still have room; don't reject.
+            return True, f"{total_committed}/{total_qty} committed"
+
+        remaining = max(0, total_qty - total_committed)
+        pending = self._sbss_pending_count(barcode)
+        detail = f"{total_committed}/{total_qty} committed, {pending} queued"
+        return pending < remaining, detail
+
+    def _sbss_enqueue(self, scan):
+        """Queue a scan once; retries cannot add a second copy of the same scan."""
+        sid = scan.get("id")
+        if not sid:
+            return False
+        with self._sbss_lock:
+            if sid in self._sbss_scheduled or sid in self._sbss_terminal:
+                return False
+            self._sbss_scheduled.add(sid)
+        try:
+            self._sbss_queue.put(scan)
+        except Exception:
+            with self._sbss_lock:
+                self._sbss_scheduled.discard(sid)
+            raise
+        return True
+
+    def _sbss_current_scan(self, scan):
+        sid = scan.get("id")
+        if not sid:
+            return None
+        with self._data_lock:
+            return next((s for s in self.data.get("scans", []) if s.get("id") == sid), None)
+
+    def _sbss_finish_scan(self, scan, result, message, fg):
+        scan["result"] = result
+        self._persist_scan(scan)
+        self.after(0, lambda s=scan: self._update_row(s))
+        self.after(0, self._refresh_pending_label)
+        self.after(0, lambda m=message, c=fg: self._scan_msg.config(text=m, fg=c))
+
+    def _sbss_complete_batches_async(self, entity_id, new_count, line_qty):
+        """Move finishing batches after the last shoe, off the scan worker thread."""
+        if line_qty > 0 and new_count < line_qty:
+            return
+        with self._sbss_lock:
+            if entity_id in self._sbss_batch_done:
+                return
+            self._sbss_batch_done.add(entity_id)
+        threading.Thread(
+            target=self._complete_finishing_batches, args=(entity_id,), daemon=True
+        ).start()
+
     def _start_sbss_worker(self):
         """Drain the SBSS queue one scan at a time so counts/record order stay consistent."""
         def loop():
             while self.running:
                 scan = self._sbss_queue.get()
+                sid = scan.get("id")
+                current = None
                 try:
                     if not self.running:
                         break
-                    self._do_sbss_attempt(scan)
+                    current = self._sbss_current_scan(scan)
+                    if current is None:
+                        log.debug(f"SBSS: scan {sid} no longer exists — skipping")
+                        continue
+                    if current.get("result") != "pending":
+                        with self._sbss_lock:
+                            self._sbss_terminal.add(sid)
+                        log.debug(f"SBSS: scan {sid} already {current.get('result')} — skipping")
+                        continue
+                    self._do_sbss_attempt(current)
                 except Exception as e:
-                    log.error(f"SBSS worker crashed for barcode={scan.get('batch_id')}: {e}")
+                    target = current or scan
+                    log.error(f"SBSS worker crashed for barcode={target.get('batch_id')}: {e}")
                     try:
-                        scan["result"] = "pending"
-                        self._persist_scan(scan)
+                        target["result"] = "pending"
+                        self._persist_scan(target)
                     except Exception:
                         pass
                 finally:
+                    with self._sbss_lock:
+                        self._sbss_scheduled.discard(sid)
                     self._sbss_queue.task_done()
         threading.Thread(target=loop, daemon=True).start()
 
-    def _sbss_is_in_flight(self, scan_id):
-        with self._sbss_in_flight_lock:
-            return scan_id in self._sbss_in_flight
-
     def _process_sbss_scan(self, barcode):
         now = datetime.now()
-        scan = {
-            "id":        f"{now.strftime('%Y%m%d%H%M%S%f')}-SBSS-{barcode}",
-            "type":      "sbss",
-            "date":      now.strftime("%Y-%m-%d"),
-            "time":      now.strftime("%H:%M:%S"),
-            "user_name": (self.data.get("session") or {}).get("user_name", ""),
-            "batch_id":  barcode,
-            "entity_id": "",
-            "shoe":      "shoe-by-shoe",
-            "size":      "",
-            "qty":       "",
-            "result":    "pending",
-            "attempts":  0,
-        }
-        # Record immediately so the scan can never be lost, then queue the attempt.
-        self.data.setdefault("scans", []).append(scan)
-        save_data(self.data)
-        self.after(0, lambda s=scan: self._insert_row(s, prepend=True))
-        self.after(0, self._refresh_pending_label)
-        self._sbss_queue.put(scan)
+        try:
+            with self._sbss_barcode_lock(barcode):
+                state = self._sbss_get_state(barcode, resolve=True)
+                allowed, detail = self._sbss_capacity(barcode, state)
+                # A cached "full" order must not block forever if someone
+                # raises the quantity or resets the count, so re-check first.
+                if not allowed and state and time.monotonic() - state.get("updated_at", 0) > SBSS_STATE_TTL:
+                    refreshed = self._sbss_refresh_state(barcode)
+                    if refreshed is not None:
+                        state = refreshed
+                        allowed, detail = self._sbss_capacity(barcode, state)
+                if not allowed:
+                    log.warning(f"SBSS: rejected '{barcode}' locally — {detail}")
+                    self.after(0, lambda b=barcode, d=detail: self._scan_msg.config(
+                        text=f"✗ {b} — order full ({d}); scan not accepted", fg=DANGER))
+                    return
+
+                scan = {
+                    "id":        f"{now.strftime('%Y%m%d%H%M%S%f')}-SBSS-{barcode}",
+                    "type":      "sbss",
+                    "date":      now.strftime("%Y-%m-%d"),
+                    "time":      now.strftime("%H:%M:%S"),
+                    "user_name": (self.data.get("session") or {}).get("user_name", ""),
+                    "batch_id":  barcode,
+                    "entity_id": "",
+                    "shoe":      "shoe-by-shoe",
+                    "size":      "",
+                    "qty":       "",
+                    "result":    "pending",
+                    "attempts":  0,
+                }
+                # Record immediately so the scan can never be lost, then queue the attempt.
+                with self._data_lock:
+                    self.data.setdefault("scans", []).append(scan)
+                    save_data(self.data)
+                self.after(0, lambda s=scan: self._insert_row(s, prepend=True))
+                self.after(0, self._refresh_pending_label)
+                msg = f"⟳ {barcode} queued" + (f" ({detail})" if detail else "")
+                self.after(0, lambda m=msg: self._scan_msg.config(text=m, fg=WARNING))
+                self._sbss_enqueue(scan)
+        except Exception as e:
+            log.error(f"SBSS: could not queue '{barcode}': {e}")
+            self.after(0, lambda b=barcode: self._scan_msg.config(
+                text=f"✗ {b} — could not queue scan", fg=DANGER))
 
     def _do_sbss_attempt(self, scan):
         """Resolve entity list and increment the first entity with room. Safe to call on retry."""
-        with self._sbss_in_flight_lock:
-            if scan["id"] in self._sbss_in_flight:
-                log.debug(f"SBSS: scan {scan['id']} already in-flight — skipping duplicate attempt")
-                return
-            self._sbss_in_flight.add(scan["id"])
         try:
             self._do_sbss_attempt_impl(scan)
         except Exception as e:
             log.error(f"SBSS worker crashed for barcode={scan.get('batch_id')}: {e}")
-            scan["result"] = "pending"
-            self._persist_scan(scan)
-            self.after(0, lambda s=scan: self._update_row(s))
-            self.after(0, self._refresh_pending_label)
-            self.after(0, lambda b=scan.get('batch_id'): self._scan_msg.config(
-                text=f"⟳ {b} — error, will retry", fg=WARNING))
-        finally:
-            with self._sbss_in_flight_lock:
-                self._sbss_in_flight.discard(scan["id"])
+            self._sbss_finish_scan(
+                scan, "pending",
+                f"⟳ {scan.get('batch_id')} — error, will retry", WARNING)
 
     def _do_sbss_attempt_impl(self, scan):
         """Resolve entity list and increment the first entity with room. Safe to call on retry."""
@@ -1868,109 +2161,136 @@ class ScannerApp(tk.Tk):
         scan["attempts"] = scan.get("attempts", 0) + 1
         log.debug(f"SBSS: attempt {scan['attempts']} for barcode='{barcode}'")
 
-        # Step 1 — resolve entity ID(s)
-        response = self.api.get_entity_id_from_unique_property_value(
-            SBSS_SETGROUP_ID, SBSS_BARCODE_PROP, barcode)
-        log.debug(f"SBSS: get_entity_id response={response}")
-
-        if not response:
-            log.warning(f"SBSS: lookup failed for '{barcode}' — will retry")
-            scan["result"] = "pending"
-            self._persist_scan(scan)
-            self.after(0, lambda s=scan: self._update_row(s))
-            self.after(0, self._refresh_pending_label)
-            self.after(0, lambda: self._scan_msg.config(
-                text=f"⟳ {barcode} — lookup failed, will retry", fg=WARNING))
+        if scan["attempts"] > SBSS_MAX_ATTEMPTS:
+            log.warning(f"SBSS: giving up on '{barcode}' after {SBSS_MAX_ATTEMPTS} attempts")
+            self._sbss_finish_scan(
+                scan, "fail",
+                f"✗ {barcode} — gave up after {SBSS_MAX_ATTEMPTS} attempts", DANGER)
             return
 
-        if isinstance(response, dict) and "list" in response:
-            entity_ids = [str(e).strip() for e in response["list"] if str(e).strip()]
-        elif isinstance(response, dict):
-            eid = str(response.get("id") or response.get("entityID") or "").strip()
-            entity_ids = [eid] if eid else []
-        else:
-            entity_ids = [str(response).strip()]
-        entity_ids = [e for e in entity_ids if e]
+        # Step 1 — use the cached entity list if the scan-time lookup succeeded.
+        state = self._sbss_get_state(barcode, resolve=False)
+        entity_ids = list(state.get("entity_ids") or []) if state and state.get("resolved") else []
 
         if not entity_ids:
-            log.error(f"SBSS: could not resolve any entity_id for barcode '{barcode}'")
-            scan["result"] = "fail"
-            self._persist_scan(scan)
-            self.after(0, lambda s=scan: self._update_row(s))
-            self.after(0, self._refresh_pending_label)
-            self.after(0, lambda: self._scan_msg.config(
-                text=f"Could not resolve entity for: {barcode}", fg=DANGER))
-            return
+            response = self.api.get_entity_id_from_unique_property_value(
+                SBSS_SETGROUP_ID, SBSS_BARCODE_PROP, barcode)
+            log.debug(f"SBSS: get_entity_id response={response}")
+
+            if not response:
+                log.warning(f"SBSS: lookup failed for '{barcode}' — will retry")
+                self._sbss_finish_scan(
+                    scan, "pending",
+                    f"⟳ {barcode} — lookup failed, will retry", WARNING)
+                return
+
+            entity_ids = self._sbss_parse_entity_ids(response)
+            if not entity_ids:
+                log.error(f"SBSS: could not resolve any entity_id for barcode '{barcode}'")
+                self._sbss_finish_scan(
+                    scan, "fail",
+                    f"Could not resolve entity for: {barcode}", DANGER)
+                return
+            self._sbss_set_entities(barcode, entity_ids)
 
         log.info(f"SBSS: resolved entity_ids={entity_ids}")
 
         # Step 2 — walk entities; increment the first one with room
+        checked_any = False
+        unreadable_entity = False
         for entity_id in entity_ids:
             props = self.api.get_entity_property(
                 entity_id, [[SBSS_COUNT_PROP, "view"], ["OrderLineQty", "view"]])
             log.debug(f"SBSS: props for entity={entity_id}: {props}")
 
             if props is False or props is None:
+                unreadable_entity = True
                 log.warning(f"SBSS: could not fetch props for entity={entity_id}, skipping")
                 continue
 
-            try:
-                current_count = int(props.get(SBSS_COUNT_PROP) or 0)
-            except (ValueError, TypeError):
-                current_count = 0
-            try:
-                line_qty = int(props.get("OrderLineQty") or 0)
-            except (ValueError, TypeError):
-                line_qty = 0
-
+            checked_any = True
+            current_count, line_qty = self._sbss_parse_props(props)
+            self._sbss_note_entity(barcode, entity_id, current_count, line_qty)
             log.info(f"SBSS: entity={entity_id}  count={current_count}  qty={line_qty}")
 
             if line_qty > 0 and current_count >= line_qty:
                 log.info(f"SBSS: entity={entity_id} full ({current_count}/{line_qty}), moving on")
                 continue
 
-            # This entity has room — increment
-            new_count = current_count + 1
-            result = self.api.update_entity_property(
-                entity_id, {SBSS_COUNT_PROP: str(new_count)})
-            log.debug(f"SBSS: update_entity_property response={result}")
+            # This entity has room — try to claim the slot. If another PC
+            # changed the value between our read and write, re-read and retry.
+            for attempt in range(SBSS_MAX_WRITE_RETRIES + 1):
+                if line_qty > 0 and current_count >= line_qty:
+                    break
 
-            if result is not None:
-                scan["result"]    = "ok"
-                scan["entity_id"] = entity_id
-                scan["qty"]       = f"{new_count}/{line_qty}"
-                self._persist_scan(scan)
-                self.after(0, lambda s=scan: self._update_row(s))
-                self.after(0, self._refresh_pending_label)
-                self.after(0, lambda b=barcode, n=new_count, q=line_qty: self._scan_msg.config(
-                    text=f"✓ {b} — {n}/{q}", fg=SUCCESS))
-                log.info(f"SBSS: update succeeded — entity={entity_id}  {new_count}/{line_qty}")
-                self._complete_finishing_batches(entity_id)
-            else:
-                scan["result"] = "pending"
-                self._persist_scan(scan)
-                self.after(0, lambda s=scan: self._update_row(s))
-                self.after(0, self._refresh_pending_label)
-                self.after(0, lambda b=barcode: self._scan_msg.config(
-                    text=f"⟳ {b} — update failed, will retry", fg=WARNING))
-                log.warning(f"SBSS: update failed — entity={entity_id}  will retry in {RETRY_INTERVAL}s")
+                new_count = current_count + 1
+                result = self.api.update_entity_property(
+                    entity_id, {SBSS_COUNT_PROP: str(new_count)})
+                log.debug(f"SBSS: update_entity_property response={result}")
+
+                if (result is not None
+                        and not result.get("failedProps")
+                        and self._sbss_values_match(result.get(SBSS_COUNT_PROP), new_count)):
+                    # Update the local committed count before marking the scan
+                    # ok, so the reservation guard never under-counts.
+                    self._sbss_note_entity(barcode, entity_id, new_count, line_qty)
+                    scan["entity_id"] = entity_id
+                    scan["qty"]       = f"{new_count}/{line_qty}"
+                    self._sbss_finish_scan(
+                        scan, "ok",
+                        f"✓ {barcode} — {new_count}/{line_qty}", SUCCESS)
+                    log.info(f"SBSS: update succeeded — entity={entity_id}  {new_count}/{line_qty}")
+                    self._sbss_complete_batches_async(entity_id, new_count, line_qty)
+                    return
+
+                if result is None:
+                    log.warning(f"SBSS: update failed — entity={entity_id}  will retry in {RETRY_INTERVAL}s")
+                    break
+
+                log.warning(
+                    f"SBSS: write conflict for entity={entity_id} "
+                    f"(wanted {new_count}, got {result.get(SBSS_COUNT_PROP)!r}) — re-reading")
+
+                props = self.api.get_entity_property(
+                    entity_id, [[SBSS_COUNT_PROP, "view"], ["OrderLineQty", "view"]])
+                if props is False or props is None:
+                    unreadable_entity = True
+                    break
+                current_count, line_qty = self._sbss_parse_props(props)
+                self._sbss_note_entity(barcode, entity_id, current_count, line_qty)
+                log.info(f"SBSS: entity={entity_id} now count={current_count} qty={line_qty}")
+
+            if line_qty > 0 and current_count >= line_qty:
+                log.info(f"SBSS: entity={entity_id} filled while retrying — moving on")
+                continue
+
+            # Still has room but the write did not land: retry this scan later.
+            self._sbss_finish_scan(
+                scan, "pending",
+                f"⟳ {barcode} — update failed, will retry", WARNING)
             return
 
-        # All entities full — nothing left to do, mark done
-        scan["result"] = "ok"
-        self._persist_scan(scan)
-        self.after(0, lambda s=scan: self._update_row(s))
-        self.after(0, self._refresh_pending_label)
-        log.warning(f"SBSS: all entities full for barcode '{barcode}'")
-        self.after(0, lambda b=barcode: self._scan_msg.config(
-            text=f"All orders full for barcode: {b}", fg=WARNING))
+        if checked_any and not unreadable_entity:
+            log.warning(f"SBSS: all entities full for barcode '{barcode}'")
+            self._sbss_finish_scan(
+                scan, "fail",
+                f"Order full for barcode: {barcode}", WARNING)
+        else:
+            log.warning(f"SBSS: could not read order for barcode '{barcode}' — will retry")
+            self._sbss_finish_scan(
+                scan, "pending",
+                f"⟳ {barcode} — could not read order, will retry", WARNING)
 
     def _persist_scan(self, updated):
-        for i, s in enumerate(self.data.get("scans", [])):
-            if s["id"] == updated["id"]:
-                self.data["scans"][i] = updated
-                break
-        save_data(self.data)
+        with self._data_lock:
+            for i, s in enumerate(self.data.get("scans", [])):
+                if s["id"] == updated["id"]:
+                    self.data["scans"][i] = updated
+                    break
+            save_data(self.data)
+        if updated.get("type") == "sbss" and updated.get("result") in ("ok", "fail"):
+            with self._sbss_lock:
+                self._sbss_terminal.add(updated["id"])
 
     def _complete_finishing_batches(self, sub_order_id):
         """Best-effort: move any related Batch still in Finishing phase to
@@ -1986,7 +2306,6 @@ class ScannerApp(tk.Tk):
                 return
             for batch in batches:
                 phase = str(batch.get("UnitProductionPhase") or "").strip()
-                print(phase)
                 if phase != FINISHING_PHASE:
                     continue
                 result = self.api.update_entity_property(
@@ -2001,24 +2320,22 @@ class ScannerApp(tk.Tk):
     # ── Retry loop ────────────────────────────────────────────────────────────
     def _flush_pending_scans(self):
         """Retry every scan still in 'pending' state. Safe from any thread."""
-        self.data              = load_data()
         self._clear_expired_pending_scans()
         if not self.api:
             log.debug("Flush pending — not logged in, skipping")
             return
-        pending = [s for s in self.data.get("scans", [])
-                   if s.get("result") == "pending"]
+        with self._data_lock:
+            pending = [s for s in self.data.get("scans", [])
+                       if s.get("result") == "pending"]
         if not pending:
             log.debug("Flush pending — no pending scans")
             return
         log.info(f"Flushing {len(pending)} pending scan(s)")
         for scan in pending:
             if scan.get("type") == "sbss":
-                # Never double-process a scan the queue is already working on.
-                if self._sbss_is_in_flight(scan["id"]):
-                    log.debug(f"Jump scan {scan['id']} — already in-flight")
-                    continue
-                self._sbss_queue.put(scan)
+                # _sbss_enqueue refuses IDs already queued, in-flight, or done.
+                if not self._sbss_enqueue(scan):
+                    log.debug(f"Jump scan {scan['id']} — already queued/in-flight/done")
             elif scan.get("type") == "box":
                 self._process_box_scan(scan)
             else:
@@ -2030,17 +2347,18 @@ class ScannerApp(tk.Tk):
         except Exception as e:
             log.warning("Could not compute pending-scan expiry cutoff: %s" % e)
             return
-        scans = self.data.get("scans", [])
-        expired_ids = {
-            s.get("id") for s in scans
-            if s.get("result") == "pending" and _scan_date(s) < cutoff
-        }
-        if not expired_ids:
-            return
-        self.data["scans"] = [
-            s for s in scans if s.get("id") not in expired_ids
-        ]
-        save_data(self.data)
+        with self._data_lock:
+            scans = self.data.get("scans", [])
+            expired_ids = {
+                s.get("id") for s in scans
+                if s.get("result") == "pending" and _scan_date(s) < cutoff
+            }
+            if not expired_ids:
+                return
+            self.data["scans"] = [
+                s for s in scans if s.get("id") not in expired_ids
+            ]
+            save_data(self.data)
         log.info("Auto-cleared %d pending scan(s) older than 7 days" % len(expired_ids))
         if getattr(self, "_tree", None):
             self.after(0, self._refresh_scan_log_view)
@@ -2066,7 +2384,7 @@ class ScannerApp(tk.Tk):
 
         def resolve():
             # Refresh user list off the UI thread so a slow API never freezes
-            # the scan screen (fetch_users_from_api can block for up to ~200s).
+            # the scan screen (fetch_users_from_api can block on the network).
             if self.api:
                 try:
                     fetch_users_from_api(self.api, self.settings)
@@ -2923,14 +3241,15 @@ class ScannerApp(tk.Tk):
         threading.Thread(target=do_switch, daemon=True).start()
 
     def _clear_pending_scans(self):
-        pending = [s for s in self.data.get("scans", [])
-                   if s.get("result") == "pending"]
-        if not pending:
-            self._scan_msg.config(text="No pending scans to clear.", fg=TEXT_DIM)
-            return
-        self.data["scans"] = [s for s in self.data.get("scans", [])
-                              if s.get("result") != "pending"]
-        save_data(self.data)
+        with self._data_lock:
+            pending = [s for s in self.data.get("scans", [])
+                       if s.get("result") == "pending"]
+            if not pending:
+                self._scan_msg.config(text="No pending scans to clear.", fg=TEXT_DIM)
+                return
+            self.data["scans"] = [s for s in self.data.get("scans", [])
+                                  if s.get("result") != "pending"]
+            save_data(self.data)
         self._refresh_scan_log_view()
         self._refresh_pending_label()
         log.warning("[CLR_PENDING] Removed %d pending scan(s)" % len(pending))
