@@ -1,6 +1,8 @@
 scanner_data.json
 settings.json
 launcher.log
+scanner.log
+scanner.log.*
 .deps_installed
 backups/
 .idea/

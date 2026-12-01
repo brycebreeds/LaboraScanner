@@ -14,6 +14,7 @@ import subprocess
 import sys
 import os
 from datetime import datetime, timedelta
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 from UniAPI import UniAPI
@@ -88,6 +89,17 @@ logging.basicConfig(
     datefmt="%H:%M:%S",
 )
 log = logging.getLogger("scanner")
+# Keep a persistent log next to the data files — console output is lost when
+# the app runs from the launcher, which makes scan disputes impossible to trace.
+try:
+    _file_handler = RotatingFileHandler(
+        SCRIPT_DIR / "scanner.log", maxBytes=5_000_000, backupCount=3,
+        encoding="utf-8")
+    _file_handler.setFormatter(logging.Formatter(
+        "%(asctime)s  %(levelname)-8s  %(message)s", datefmt="%Y-%m-%d %H:%M:%S"))
+    log.addHandler(_file_handler)
+except Exception as _log_err:
+    log.warning(f"Could not open scanner.log: {_log_err}")
 
 # ── LABORA Theme ──────────────────────────────────────────────────────────────
 RED         = "#C0181A"
@@ -146,8 +158,8 @@ SBSS_SETGROUP_ID  = "23"
 SBSS_BARCODE_PROP = "SuborderClientBarcodeshoeByShoe"
 SBSS_COUNT_PROP   = "SuborderCompletedShoeCount"
 SBSS_MAX_ATTEMPTS = 120          # ~1 hour of 30s retries before giving up
-SBSS_MAX_WRITE_RETRIES = 3       # re-read/re-write attempts when another PC wins a race
 SBSS_STATE_TTL = 60              # re-validate a cached order this often before rejecting
+SBSS_WRITE_GRACE = 60            # wait this long before re-sending an unconfirmed write
 
 FINISHING_PHASE        = "97"    # UnitProductionPhase value meaning Finishing
 BATCH_COMPLETE_PHASE   = "307"   # UnitProductionPhase value meaning Batch Complete
@@ -2064,6 +2076,16 @@ class ScannerApp(tk.Tk):
             target=self._complete_finishing_batches, args=(entity_id,), daemon=True
         ).start()
 
+    def _sbss_confirm(self, scan, barcode, entity_id, count, line_qty):
+        """Mark a scan ok once the server is known to hold its increment."""
+        self._sbss_note_entity(barcode, entity_id, count, line_qty)
+        scan["entity_id"] = entity_id
+        scan["qty"]       = f"{count}/{line_qty}"
+        self._sbss_finish_scan(
+            scan, "ok", f"✓ {barcode} — {count}/{line_qty}", SUCCESS)
+        log.info(f"SBSS: confirmed — entity={entity_id}  {count}/{line_qty}")
+        self._sbss_complete_batches_async(entity_id, count, line_qty)
+
     def _start_sbss_worker(self):
         """Drain the SBSS queue one scan at a time so counts/record order stay consistent."""
         def loop():
@@ -2195,6 +2217,13 @@ class ScannerApp(tk.Tk):
 
         log.info(f"SBSS: resolved entity_ids={entity_ids}")
 
+        # If a previous attempt already sent a write, resolve that entity
+        # first so the scan can never write to a second entity before the
+        # outstanding write is confirmed.
+        sent_entity = str(scan.get("sent_entity") or "")
+        if sent_entity and sent_entity in entity_ids:
+            entity_ids = [sent_entity] + [e for e in entity_ids if e != sent_entity]
+
         # Step 2 — walk entities; increment the first one with room
         checked_any = False
         unreadable_entity = False
@@ -2217,57 +2246,89 @@ class ScannerApp(tk.Tk):
                 log.info(f"SBSS: entity={entity_id} full ({current_count}/{line_qty}), moving on")
                 continue
 
-            # This entity has room — try to claim the slot. If another PC
-            # changed the value between our read and write, re-read and retry.
-            for attempt in range(SBSS_MAX_WRITE_RETRIES + 1):
-                if line_qty > 0 and current_count >= line_qty:
-                    break
-
-                new_count = current_count + 1
-                result = self.api.update_entity_property(
-                    entity_id, {SBSS_COUNT_PROP: str(new_count)})
-                log.debug(f"SBSS: update_entity_property response={result}")
-
-                if (result is not None
-                        and not result.get("failedProps")
-                        and self._sbss_values_match(result.get(SBSS_COUNT_PROP), new_count)):
-                    # Update the local committed count before marking the scan
-                    # ok, so the reservation guard never under-counts.
-                    self._sbss_note_entity(barcode, entity_id, new_count, line_qty)
-                    scan["entity_id"] = entity_id
-                    scan["qty"]       = f"{new_count}/{line_qty}"
-                    self._sbss_finish_scan(
-                        scan, "ok",
-                        f"✓ {barcode} — {new_count}/{line_qty}", SUCCESS)
-                    log.info(f"SBSS: update succeeded — entity={entity_id}  {new_count}/{line_qty}")
-                    self._sbss_complete_batches_async(entity_id, new_count, line_qty)
+            # If this scan already sent a write, never blindly send another
+            # one: an ambiguous response may still have applied server-side.
+            # Confirm the previous write first.
+            sent_entity = str(scan.get("sent_entity") or "")
+            try:
+                sent_count = int(scan.get("sent_count") or 0)
+            except (ValueError, TypeError):
+                sent_count = 0
+            if sent_entity == entity_id and sent_count > 0:
+                if current_count >= sent_count:
+                    log.info(
+                        f"SBSS: previous write already on server — entity={entity_id} "
+                        f"count={current_count} (sent {sent_count})")
+                    self._sbss_confirm(scan, barcode, entity_id, current_count, line_qty)
                     return
-
-                if result is None:
-                    log.warning(f"SBSS: update failed — entity={entity_id}  will retry in {RETRY_INTERVAL}s")
-                    break
-
+                age = time.time() - float(scan.get("sent_at") or 0)
+                if age < SBSS_WRITE_GRACE:
+                    log.info(
+                        f"SBSS: write for entity={entity_id} not confirmed yet "
+                        f"(sent {sent_count}, server {current_count}, {int(age)}s ago) — waiting")
+                    self._sbss_finish_scan(
+                        scan, "pending",
+                        f"⟳ {barcode} — confirming last write, will retry", WARNING)
+                    return
                 log.warning(
-                    f"SBSS: write conflict for entity={entity_id} "
-                    f"(wanted {new_count}, got {result.get(SBSS_COUNT_PROP)!r}) — re-reading")
-
-                props = self.api.get_entity_property(
-                    entity_id, [[SBSS_COUNT_PROP, "view"], ["OrderLineQty", "view"]])
-                if props is False or props is None:
-                    unreadable_entity = True
-                    break
-                current_count, line_qty = self._sbss_parse_props(props)
-                self._sbss_note_entity(barcode, entity_id, current_count, line_qty)
-                log.info(f"SBSS: entity={entity_id} now count={current_count} qty={line_qty}")
+                    f"SBSS: write for entity={entity_id} did not land after "
+                    f"{int(age)}s (sent {sent_count}, server {current_count}) — re-sending")
 
             if line_qty > 0 and current_count >= line_qty:
-                log.info(f"SBSS: entity={entity_id} filled while retrying — moving on")
+                log.info(f"SBSS: entity={entity_id} full ({current_count}/{line_qty}), moving on")
                 continue
 
-            # Still has room but the write did not land: retry this scan later.
+            new_count = current_count + 1
+            # Record the exact value before sending it, so a crash or a lost
+            # response makes the retry confirm instead of increment again.
+            scan["entity_id"]   = entity_id
+            scan["sent_entity"] = entity_id
+            scan["sent_count"]  = new_count
+            scan["sent_at"]     = time.time()
+            self._persist_scan(scan)
+
+            result = self.api.update_entity_property(
+                entity_id, {SBSS_COUNT_PROP: str(new_count)})
+            log.debug(f"SBSS: update_entity_property response={result}")
+
+            # A matching echo means the write landed. Anything else (None,
+            # failedProps, stale value) is only *ambiguous* — the endpoint has
+            # echoed stale values while applying the write. Never rewrite on
+            # that alone; read the entity back and decide from that.
+            if (result is not None
+                    and self._sbss_values_match(result.get(SBSS_COUNT_PROP), new_count)):
+                self._sbss_confirm(scan, barcode, entity_id, new_count, line_qty)
+                return
+
+            echoed = None if result is None else result.get(SBSS_COUNT_PROP)
+            failed = None if result is None else result.get("failedProps")
+            log.warning(
+                f"SBSS: ambiguous write response for entity={entity_id} "
+                f"(sent {new_count}, echo {echoed!r}, failed={failed!r}) — reading back")
+            props = self.api.get_entity_property(
+                entity_id, [[SBSS_COUNT_PROP, "view"], ["OrderLineQty", "view"]])
+            if props is False or props is None:
+                log.warning(f"SBSS: read-back failed for entity={entity_id} — will retry")
+                self._sbss_finish_scan(
+                    scan, "pending",
+                    f"⟳ {barcode} — verifying write, will retry", WARNING)
+                return
+
+            current_count, line_qty = self._sbss_parse_props(props)
+            self._sbss_note_entity(barcode, entity_id, current_count, line_qty)
+            log.info(f"SBSS: entity={entity_id} read-back count={current_count} qty={line_qty}")
+            if current_count >= new_count:
+                self._sbss_confirm(scan, barcode, entity_id, current_count, line_qty)
+                return
+
+            # The write is not visible yet. Leave the scan pending; the retry
+            # confirms (or re-sends after SBSS_WRITE_GRACE), never doubles.
+            log.warning(
+                f"SBSS: write for entity={entity_id} count={new_count} not visible "
+                f"(read {current_count}) — leaving pending")
             self._sbss_finish_scan(
                 scan, "pending",
-                f"⟳ {barcode} — update failed, will retry", WARNING)
+                f"⟳ {barcode} — write not confirmed, will retry", WARNING)
             return
 
         if checked_any and not unreadable_entity:
