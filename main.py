@@ -705,6 +705,9 @@ def restart_app():
 class ScannerApp(tk.Tk):
     def __init__(self):
         super().__init__()
+        # Locks must exist before any startup helper touches shared state.
+        self._data_lock = threading.RLock()     # protects scanner_data.json mutations
+        self._sbss_lock = threading.RLock()     # protects the SBSS state below
         self.title("LABORA — Barcode Scanner")
         self.configure(bg=BG)
         self.resizable(True, True)
@@ -727,8 +730,6 @@ class ScannerApp(tk.Tk):
         self._sbss_state = {}                   # barcode -> cached entity/qty/count state
         self._sbss_barcode_locks = {}           # barcode -> lock used while resolving/reserving
         self._sbss_batch_done = set()           # entity ids whose finishing batch was completed
-        self._sbss_lock = threading.RLock()     # protects the SBSS state above
-        self._data_lock = threading.RLock()     # protects scanner_data.json mutations
 
         self._import_buffer = ""   # accumulates keystrokes for global IMPORT catch
         self._login_barcode_buffer = ""   # accumulates keystrokes on login screen
