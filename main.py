@@ -73,8 +73,9 @@ if _labora_root:
 else:
     SCRIPT_DIR = Path(__file__).parent
 
-SETTINGS_FILE  = SCRIPT_DIR / "settings.json"   # app-owned runtime config (instance_id, users) — untracked
-SECRETS_FILE   = SCRIPT_DIR / "secrets.json"    # user-maintained site config (baseurl, sftp) — read-only
+SETTINGS_FILE  = SCRIPT_DIR / "settings.json"   # app-owned runtime config (instance_id, users) - untracked
+SECRETS_FILE   = SCRIPT_DIR / "secrets.json"    # user-maintained site config (baseurl, sftp) - read-only
+INSTANCE_FILE  = SCRIPT_DIR / ".instance_id"    # per-machine identity - never copy between machines
 DATA_FILE      = SCRIPT_DIR / "scanner_data.json"
 RETRY_INTERVAL = 30    # seconds
 SYNC_INTERVAL  = 3600  # seconds — hourly SFTP sync
@@ -168,13 +169,18 @@ BATCH_COMPLETE_PHASE   = "307"   # UnitProductionPhase value meaning Batch Compl
 # ── Secrets (user-owned, read-only) ───────────────────────────────────────────
 _WRITE_LOCK = threading.Lock()   # serialises atomic JSON writes across threads
 
-def _atomic_write_json(path, data):
-    """Write JSON atomically: temp file in the same dir, then os.replace."""
+def _atomic_write(path, text, encoding="utf-8"):
+    """Write text atomically: temp file in the same dir, then os.replace."""
     with _WRITE_LOCK:
         tmp = path.with_name(path.name + ".tmp")
-        tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        tmp.write_text(text, encoding=encoding)
         os.replace(tmp, path)
     log.debug(f"Atomic write: {path.name}")
+
+
+def _atomic_write_json(path, data):
+    """Write JSON atomically via _atomic_write."""
+    _atomic_write(path, json.dumps(data, indent=2), encoding="utf-8")
 
 def load_secrets():
     """Read secrets.json (user-maintained site config: baseurl, sftp)."""
@@ -183,10 +189,52 @@ def load_secrets():
             d = json.loads(SECRETS_FILE.read_text(encoding="utf-8"))
             if isinstance(d, dict):
                 return d
-            log.warning("secrets.json invalid — ignoring it")
+            log.warning("secrets.json invalid - ignoring it")
     except Exception as e:
         log.error(f"Could not read secrets.json: {e}")
     return {}
+
+
+def _new_instance_id():
+    return uuid.uuid4().hex[:12]
+
+
+def get_or_create_instance_id():
+    """Return this machine's instance ID, creating/persisting it if needed.
+
+    The ID is stored in .instance_id (per-machine, untracked, never copied by
+    update/rollback). settings.json may also contain instance_id for backward
+    compatibility, but .instance_id is authoritative when present.
+
+    If .instance_id is missing, a fresh ID is generated. We intentionally do
+    not reuse settings.json instance_id in that case because copied settings.json
+    files caused duplicate IDs across machines.
+    """
+    try:
+        if INSTANCE_FILE.exists():
+            value = INSTANCE_FILE.read_text(encoding="utf-8").strip()
+            if re.fullmatch(r"[0-9a-fA-F]{12,32}", value):
+                return value.lower()
+            log.warning(f"Ignoring invalid .instance_id value: {value!r}")
+    except Exception as e:
+        log.warning(f"Could not read .instance_id: {e}")
+
+    # Do not migrate settings.json instance_id blindly: copied settings.json
+    # caused duplicate IDs across machines. Generate a fresh per-machine ID when
+    # .instance_id is missing. Existing installs get a new ID once; this is safer
+    # than continuing to collide on the server.
+    instance_id = _new_instance_id()
+    try:
+        _atomic_write(INSTANCE_FILE, instance_id)
+        try:
+            if os.name != "nt":
+                os.chmod(INSTANCE_FILE, 0o600)
+        except Exception:
+            pass
+        log.warning(f"Generated new per-machine instance_id (no .instance_id file found): {instance_id}")
+    except Exception as e:
+        log.error(f"Could not write .instance_id: {e}")
+    return instance_id
 
 
 # ── Settings ──────────────────────────────────────────────────────────────────
@@ -226,18 +274,19 @@ def load_settings():
         if not u.get("name") or not u.get("token"):
             log.warning(f"User entry missing name or token (will be refreshed from API): {u}")
 
-    # settings.json is app-owned runtime config (not tracked in git). Seed a
-    # per-machine instance_id into it on first run.
+    # Instance identity is per-machine, stored in .instance_id. Keep a copy in
+    # settings for backward compatibility/visibility, but never treat settings as
+    # authoritative because settings.json may be copied between machines.
+    instance_id = get_or_create_instance_id()
     changed = False
-    if not s.get("instance_id"):
-        s["instance_id"] = uuid.uuid4().hex[:12]
+    if str(s.get("instance_id", "")).strip().lower() != instance_id:
+        s["instance_id"] = instance_id
         changed = True
 
     if changed:
         save_settings(s)
-        log.info(f"Generated new instance_id: {s['instance_id']}")
 
-    log.info(f"Settings loaded — baseurl={s['baseurl']}  instance_id={s['instance_id']}  users={[u['name'] for u in s['users']]}")
+    log.info(f"Settings loaded - baseurl={s['baseurl']}  instance_id={s['instance_id']}  users={[u['name'] for u in s['users']]}")
     return s, None
 
 
@@ -665,7 +714,7 @@ def git_checkout_and_pull(commit_hash):
         # older commits may still have settings.json in their tree, so the
         # skip-worktree flag keeps a rollback from clobbering the local config.
         runtime_files = ["scanner_data.json", "settings.json", "secrets.json",
-                         "launcher.log", ".deps_installed"]
+                         ".instance_id", "launcher.log", ".deps_installed"]
         for f in runtime_files:
             skip = subprocess.run(
                 [_GIT_EXE] + _GIT_SAFE + ["update-index", "--skip-worktree", f],
