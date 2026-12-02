@@ -153,6 +153,7 @@ FONT_XS     = (_UI_FONT, 8)
 # Batch/update/select regexes are declared on ScannerApp (see _submit_scan).
 NUMERIC_RE   = re.compile(r"^\d+$")
 DEBUG_CON_RE = re.compile(r"^DEBUG_CON$",        re.IGNORECASE)
+RUN_DAILY_RE = re.compile(r"^RUN_DAILY$",        re.IGNORECASE)
 
 # ── Shoe-by-shoe scanning constants ───────────────────────────────────────────
 SBSS_SETGROUP_ID  = "23"
@@ -793,6 +794,7 @@ class ScannerApp(tk.Tk):
         self._topbar        = None # topbar frame ref for bg flash
         self._clear_banner  = None # clear-mode warning banner widget
         self._clear_confirm_overlay = None  # clear-mode YES/NO confirmation overlay
+        self._sync_in_progress = False  # guards manual RUN_DAILY barcode
         self._style()
         self._boot()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -1382,6 +1384,8 @@ class ScannerApp(tk.Tk):
             self._toggle_clear_mode()
         elif self.CLR_PENDING_RE.match(raw):
             self._clear_pending_scans()
+        elif RUN_DAILY_RE.match(raw):
+            self._handle_run_daily_barcode()
         elif self.UPDATE_RE.match(raw):
             self._handle_update_barcode(raw)
         elif self.USER_RE.match(raw):
@@ -1419,7 +1423,50 @@ class ScannerApp(tk.Tk):
             self._scan_msg.config(
                 text=f"Invalid barcode: {raw}", fg=DANGER)
 
-    # ── Update barcode handling ───────────────────────────────────────────────
+    # -- Manual daily sync barcode ------------------------------------------------
+    def _handle_run_daily_barcode(self):
+        if self._sync_in_progress:
+            log.info("RUN_DAILY ignored - sync already in progress")
+            self._scan_msg.config(text="Daily sync already running...", fg=WARNING)
+            return
+
+        sftp_cfg = (self.settings or {}).get("sftp") or {}
+        if not sftp_cfg.get("host"):
+            log.warning("RUN_DAILY rejected - SFTP not configured")
+            self._scan_msg.config(text="SFTP not configured - cannot run daily sync.", fg=DANGER)
+            return
+
+        log.info("RUN_DAILY barcode scanned - starting manual daily sync")
+        self._sync_in_progress = True
+        self._scan_msg.config(text="Running daily sync...", fg=WARNING)
+
+        def do_sync():
+            try:
+                synced_ids = {
+                    s.get("id") for s in self.data.get("scans", [])
+                    if s.get("result") == "ok" and _scan_date(s) < datetime.now().strftime("%Y%m%d")
+                }
+                success = run_hourly_sync(self.data, self.settings)
+                if success and synced_ids:
+                    self.after(0, lambda ids=synced_ids: self._clear_synced_scans(ids))
+
+                def finish(ok=success):
+                    self._sync_in_progress = False
+                    if ok:
+                        self._scan_msg.config(text="Daily sync complete", fg=SUCCESS)
+                    else:
+                        self._scan_msg.config(text="Daily sync failed - check scanner.log", fg=DANGER)
+                self.after(0, finish)
+            except Exception as e:
+                log.error(f"Manual RUN_DAILY sync failed: {e}")
+                def finish_err():
+                    self._sync_in_progress = False
+                    self._scan_msg.config(text=f"Daily sync error: {e}", fg=DANGER)
+                self.after(0, finish_err)
+
+        threading.Thread(target=do_sync, daemon=True).start()
+
+    # -- Update barcode handling ---------------------------------------------------
     def _handle_update_barcode(self, raw):
         normalised = raw.upper()
 
