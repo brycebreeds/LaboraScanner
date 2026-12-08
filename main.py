@@ -78,7 +78,29 @@ SECRETS_FILE   = SCRIPT_DIR / "secrets.json"    # user-maintained site config (b
 INSTANCE_FILE  = SCRIPT_DIR / ".instance_id"    # per-machine identity - never copy between machines
 DATA_FILE      = SCRIPT_DIR / "scanner_data.json"
 RETRY_INTERVAL = 30    # seconds
-SYNC_INTERVAL  = 3600  # seconds — hourly SFTP sync
+SYNC_INTERVAL_DEFAULT = 300  # seconds — default SFTP sync cadence (5 min)
+SYNC_INTERVAL_MIN     = 60   # seconds — floor to protect the SFTP server
+_sync_lock = threading.Lock()  # one SFTP sync at a time across all callers
+
+
+def get_sync_interval(settings=None) -> int:
+    """Return the configured SFTP sync interval in seconds.
+
+    Read from settings["sync_interval_seconds"], clamped to SYNC_INTERVAL_MIN.
+    Falls back to SYNC_INTERVAL_DEFAULT when unset or invalid.
+    """
+    raw = (settings or {}).get("sync_interval_seconds")
+    if raw is None:
+        return SYNC_INTERVAL_DEFAULT
+    try:
+        seconds = int(raw)
+    except (TypeError, ValueError):
+        log.warning(f"Invalid sync_interval_seconds={raw!r} — using {SYNC_INTERVAL_DEFAULT}s")
+        return SYNC_INTERVAL_DEFAULT
+    if seconds < SYNC_INTERVAL_MIN:
+        log.warning(f"sync_interval_seconds={seconds} below minimum — using {SYNC_INTERVAL_MIN}s")
+        return SYNC_INTERVAL_MIN
+    return seconds
 
 # ── Debug flags ───────────────────────────────────────────────────────────────
 DEBUG_CONNECTIVITY = False   # toggled by scanning DEBUG_CON
@@ -318,6 +340,8 @@ def save_settings(settings):
         "instance_id": settings.get("instance_id"),
         "users":       settings.get("users", []),
     }
+    if settings.get("sync_interval_seconds") is not None:
+        payload["sync_interval_seconds"] = settings["sync_interval_seconds"]
     _atomic_write_json(SETTINGS_FILE, payload)
     log.debug("settings.json saved")
 
@@ -452,14 +476,28 @@ def sftp_download_csv(settings, remote_path):
         return []
 
 
-def run_hourly_sync(data, settings):
+def run_hourly_sync(data, settings, wait=False):
     """
-    Runs every SYNC_INTERVAL seconds and once immediately on login.
+    Runs every sync interval and once immediately on login.
 
     1. For every unique date in scanner_data.json, builds/replaces
        <remote_dir>/daily/<date>_<instance_id>_scans.csv.
     2. Uploads any local backups/*.csv not yet on the server.
+
+    Only one sync runs at a time. With wait=False a call made while another
+    sync is in progress is skipped (returns None); wait=True blocks until the
+    other sync finishes so manual sign-out backups are never lost.
     """
+    if not _sync_lock.acquire(blocking=wait):
+        log.info("run_hourly_sync — another sync is in progress, skipping")
+        return None
+    try:
+        return _run_hourly_sync_locked(data, settings)
+    finally:
+        _sync_lock.release()
+
+
+def _run_hourly_sync_locked(data, settings):
     sftp_cfg = settings.get("sftp")
     if not sftp_cfg or not sftp_cfg.get("host"):
         log.debug("run_hourly_sync — no SFTP config, skipping")
@@ -568,7 +606,7 @@ def export_session_snapshot(data, settings, progress_cb=None):
         if progress_cb:
             progress_cb("Syncing to SFTP…")
         try:
-            run_hourly_sync(data, settings)
+            run_hourly_sync(data, settings, wait=True)
         except Exception as e:
             log.error(f"SFTP sync during sign-out failed: {e}")
     else:
@@ -1446,7 +1484,7 @@ class ScannerApp(tk.Tk):
                     s.get("id") for s in self.data.get("scans", [])
                     if s.get("result") == "ok" and _scan_date(s) < datetime.now().strftime("%Y%m%d")
                 }
-                success = run_hourly_sync(self.data, self.settings)
+                success = run_hourly_sync(self.data, self.settings, wait=True)
                 if success and synced_ids:
                     self.after(0, lambda ids=synced_ids: self._clear_synced_scans(ids))
 
@@ -3087,33 +3125,36 @@ class ScannerApp(tk.Tk):
         except Exception as e:
             log.warning("Could not update git version indicator: %s" % e)
 
-    # ── Hourly sync loop ──────────────────────────────────────────────────────
+    # ── Sync loop ─────────────────────────────────────────────────────────────
     def _start_sync_loop(self):
-        log.debug(f"Sync loop started — interval={SYNC_INTERVAL}s")
+        existing = getattr(self, "_sync_loop_thread", None)
+        if existing and existing.is_alive():
+            log.debug("Sync loop already running — not starting another")
+            return
+
+        def do_sync():
+            try:
+                synced_ids = {s.get("id") for s in self.data.get("scans", [])
+                              if s.get("result") == "ok" and _scan_date(s) < datetime.now().strftime("%Y%m%d")}
+                success = run_hourly_sync(self.data, self.settings)
+                if success and synced_ids:
+                    self.after(0, lambda ids=synced_ids: self._clear_synced_scans(ids))
+            except Exception as e:
+                log.error(f"Sync loop run failed: {e}")
+
         def loop():
             if self.running and self.settings:
-                try:
-                    synced_ids = {s.get("id") for s in self.data.get("scans", [])
-                                  if s.get("result") == "ok" and _scan_date(s) < datetime.now().strftime("%Y%m%d")}
-                    success = run_hourly_sync(self.data, self.settings)
-                    if success and synced_ids:
-                        self.after(0, lambda ids=synced_ids: self._clear_synced_scans(ids))
-                except Exception as e:
-                    log.error(f"Sync loop initial run failed: {e}")
+                do_sync()
             while self.running:
-                time.sleep(SYNC_INTERVAL)
+                time.sleep(get_sync_interval(self.settings))
                 if not self.running:
                     break
-                log.info("Sync loop — running hourly sync")
-                try:
-                    synced_ids = {s.get("id") for s in self.data.get("scans", [])
-                                  if s.get("result") == "ok" and _scan_date(s) < datetime.now().strftime("%Y%m%d")}
-                    success = run_hourly_sync(self.data, self.settings)
-                    if success and synced_ids:
-                        self.after(0, lambda ids=synced_ids: self._clear_synced_scans(ids))
-                except Exception as e:
-                    log.error(f"Sync loop error: {e}")
-        threading.Thread(target=loop, daemon=True).start()
+                log.debug("Sync loop — running scheduled sync")
+                do_sync()
+
+        self._sync_loop_thread = threading.Thread(target=loop, daemon=True)
+        log.info(f"Sync loop started — interval={get_sync_interval(self.settings)}s")
+        self._sync_loop_thread.start()
 
     def _clear_synced_scans(self, synced_ids):
         today = datetime.now().strftime("%Y%m%d")
