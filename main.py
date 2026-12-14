@@ -8,6 +8,7 @@ import io
 import threading
 import time
 import re
+import importlib.metadata
 import queue
 import logging
 import subprocess
@@ -32,8 +33,8 @@ _GIT_EXE = os.environ.get("LABORA_GIT", "git")
 _GIT_SAFE = ["-c", "safe.directory=*"]
 
 
-def _git_hidden_kwargs():
-    """Hide console windows for Git commands launched by the GUI app."""
+def _hidden_subprocess_kwargs():
+    """Hide console windows for helper commands launched by the GUI app."""
     try:
         import support_common as _support_common
         return _support_common.subprocess_no_window_kwargs()
@@ -809,7 +810,7 @@ def git_make_secrets_repo_managed():
     if not GIT_AVAILABLE:
         return False, "git is not available on this machine"
     try:
-        hidden = _git_hidden_kwargs()
+        hidden = _hidden_subprocess_kwargs()
 
         tracked = subprocess.run(
             [_GIT_EXE] + _GIT_SAFE + ["ls-files", "--error-unmatch", "--", "secrets.json"],
@@ -846,7 +847,7 @@ def git_checkout_and_pull(commit_hash):
         if not managed_ok:
             return False, f"secrets.json could not be made repo-managed: {managed_msg}"
 
-        hidden = _git_hidden_kwargs()
+        hidden = _hidden_subprocess_kwargs()
         log.info(f"git fetch origin")
         fetch = subprocess.run(
             [_GIT_EXE] + _GIT_SAFE + ["fetch", "origin"],
@@ -910,6 +911,93 @@ def git_checkout_and_pull(commit_hash):
         return False, str(e)
 
 
+def install_requirements():
+    """Install/refresh Python dependencies from requirements.txt after an update.
+
+    Returns (success: bool, message: str). Never raises: the caller logs the
+    result and still restarts, so a device cannot get stuck half-updated.
+    """
+    req = SCRIPT_DIR / "requirements.txt"
+    if not req.exists():
+        return True, "requirements.txt not found - skipped"
+
+    exe = sys.executable
+    # The GUI runs under pythonw.exe, which has no console; pip behaves better
+    # with the sibling console interpreter when it exists.
+    if os.name == "nt" and Path(exe).name.lower() == "pythonw.exe":
+        console = Path(exe).with_name("python.exe")
+        if console.exists():
+            exe = str(console)
+
+    cmd = [exe, "-m", "pip", "install", "-r", str(req),
+           "--disable-pip-version-check", "--no-input"]
+    log.info("Installing requirements after update")
+    try:
+        r = subprocess.run(
+            cmd, cwd=SCRIPT_DIR, capture_output=True, text=True, timeout=600,
+            **_hidden_subprocess_kwargs()
+        )
+    except subprocess.TimeoutExpired:
+        log.error("pip install timed out after 600s")
+        return False, "pip install timed out after 600s"
+    except Exception as e:
+        log.error(f"pip install could not run: {e}")
+        return False, str(e)
+
+    if r.returncode != 0:
+        tail = (r.stderr or r.stdout or "").strip().splitlines()[-5:]
+        detail = " | ".join(tail) if tail else "unknown pip error"
+        log.error(f"pip install failed rc={r.returncode}: {detail}")
+        return False, detail
+    log.info("Requirements installed successfully")
+    return True, "requirements installed"
+
+
+def _requirement_distribution_names():
+    """Return distribution names declared in requirements.txt (best effort)."""
+    req = SCRIPT_DIR / "requirements.txt"
+    if not req.exists():
+        return []
+    try:
+        lines = req.read_text(encoding="utf-8").splitlines()
+    except Exception:
+        return []
+    names = []
+    for line in lines:
+        line = line.split("#", 1)[0].strip()
+        if not line or line.startswith("-"):
+            continue
+        m = re.match(r"^([A-Za-z0-9][A-Za-z0-9._-]*)", line)
+        if m:
+            names.append(m.group(1))
+    return names
+
+
+def ensure_requirements_installed():
+    """Install requirements only when a declared distribution is missing.
+
+    This runs on startup, so the first launch of newly updated code can repair
+    dependencies that the previous version did not know about (for example a
+    newly added tray dependency).
+    """
+    names = _requirement_distribution_names()
+    if not names:
+        return True, "no requirements to check"
+
+    missing = []
+    for name in names:
+        try:
+            importlib.metadata.distribution(name)
+        except Exception:
+            missing.append(name)
+
+    if not missing:
+        return True, "all requirements are installed"
+
+    log.warning(f"Missing Python package(s): {', '.join(missing)} - installing requirements")
+    return install_requirements()
+
+
 def restart_app():
     """Restart the application - works on Windows, Linux, and macOS."""
     log.info("Restarting app...")
@@ -925,6 +1013,10 @@ def _bootstrap_support_agent_async(reason="startup"):
     """Install/start the support agent in the background (no UI blocking)."""
     def run():
         try:
+            # The first launch after an update can be running code whose new
+            # dependencies the old version never installed.
+            deps_ok, deps_msg = ensure_requirements_installed()
+            log.info(f"Support dependency check: {'OK' if deps_ok else 'failed'} - {deps_msg}")
             import support_bootstrap
             ok, msg = support_bootstrap.bootstrap_support_agent(reason=reason, logger=log)
             if ok:
@@ -1010,6 +1102,9 @@ class ScannerApp(tk.Tk):
             log.info(managed_msg)
         else:
             log.warning(f"Could not make secrets.json repo-managed: {managed_msg}")
+        # Bootstrap the support supervisor before settings validation: a bad or
+        # missing baseurl must not prevent unattended support from starting.
+        _bootstrap_support_agent_async("startup")
         current = git_current_hash()
         if current:
             log.info(f"Running at commit: {current}")
@@ -1019,8 +1114,6 @@ class ScannerApp(tk.Tk):
             return
         self.settings = settings
         sess = self.data.get("session")
-        # Self-heal/start support agent on normal startup (after updates/restarts too).
-        _bootstrap_support_agent_async("startup")
         if sess and sess.get("token"):
             log.info(f"Found stored session for '{sess.get('user_name')}', attempting restore")
             self._try_restore_session(sess)
@@ -1709,8 +1802,11 @@ class ScannerApp(tk.Tk):
 
         def do_update():
             success, msg = git_checkout_and_pull(commit_hash)
+            deps_msg = ""
             bootstrap_msg = ""
             if success:
+                deps_ok, deps_detail = install_requirements()
+                deps_msg = f" Dependencies: {'OK' if deps_ok else 'FAILED'} - {deps_detail}"
                 try:
                     import support_bootstrap
                     boot_ok, boot_msg = support_bootstrap.bootstrap_support_agent(
@@ -1722,9 +1818,9 @@ class ScannerApp(tk.Tk):
             upd["result"] = "ok" if success else "fail"
             self._persist_update(upd)
             if success:
-                log.info(f"Update succeeded: {msg} - restarting{bootstrap_msg}")
-                self.after(0, lambda bm=bootstrap_msg: self._scan_msg.config(
-                    text=f"Updated to {commit_hash} - restarting...{bm}", fg=SUCCESS))
+                log.info(f"Update succeeded: {msg} - restarting{deps_msg}{bootstrap_msg}")
+                self.after(0, lambda dm=deps_msg, bm=bootstrap_msg: self._scan_msg.config(
+                    text=f"Updated to {commit_hash} - restarting...{dm}{bm}", fg=SUCCESS))
                 self.after(1500, restart_app)
             else:
                 log.error(f"Update failed: {msg}")

@@ -1,3 +1,4 @@
+import importlib.util
 import os
 import platform
 import re
@@ -445,6 +446,19 @@ def bootstrap_support_agent(reason="manual", logger=None, stop_supervisor=True):
 
     if logger:
         logger.info(f"Bootstrapping support agent ({reason})")
+
+    if (sc.SCRIPT_DIR / TRAY_SCRIPT_NAME).exists():
+        try:
+            missing = [name for name in ("pystray", "PIL")
+                       if importlib.util.find_spec(name) is None]
+        except Exception:
+            missing = []
+        if missing and logger:
+            logger.warning(
+                "Support tray dependencies missing (%s) - supervisor will run "
+                "headless without a tray icon until the next dependency install",
+                ", ".join(missing),
+            )
 
     if stop_supervisor:
         stopped = stop_supervisor_processes()
