@@ -18,6 +18,8 @@ from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 from UniAPI import UniAPI
+import scanner_db
+import scanner_sync
 
 # -- Git setup -----------------------------------------------------------------
 # The launcher sets LABORA_GIT to the bundled portable git exe on Windows.
@@ -86,7 +88,7 @@ else:
 SETTINGS_FILE  = SCRIPT_DIR / "settings.json"   # app-owned runtime config (instance_id, users) - untracked
 SECRETS_FILE   = SCRIPT_DIR / "secrets.json"    # repo-managed shared config - updates overwrite local changes
 INSTANCE_FILE  = SCRIPT_DIR / ".instance_id"    # per-machine identity - never copy between machines
-DATA_FILE      = SCRIPT_DIR / "scanner_data.json"
+DATA_FILE      = SCRIPT_DIR / "scanner_data.json"  # legacy JSON migration source
 SCANNER_APP_STATUS_FILE = SCRIPT_DIR / "scanner_app_status.json"  # local runtime status for support agent
 RETRY_INTERVAL = 30    # seconds
 SYNC_INTERVAL_DEFAULT = 300  # seconds - default SFTP sync cadence (5 min)
@@ -134,6 +136,10 @@ try:
     log.addHandler(_file_handler)
 except Exception as _log_err:
     log.warning(f"Could not open scanner.log: {_log_err}")
+
+# The UI also triggers sync cycles; route those messages into scanner.log so
+# scanner_sync.log stays owned by the single background worker process.
+scanner_sync.use_logger(log)
 
 # -- LABORA Theme --------------------------------------------------------------
 RED         = "#C0181A"
@@ -326,19 +332,19 @@ def load_settings():
 
 # -- Runtime data --------------------------------------------------------------
 def load_data():
-    if DATA_FILE.exists():
-        try:
-            d = json.loads(DATA_FILE.read_text())
-            log.debug(f"Loaded scanner_data.json - {len(d.get('scans', []))} scans, {len(d.get('updates', []))} updates on record")
-            return d
-        except Exception as e:
-            log.warning(f"Could not parse scanner_data.json, starting fresh: {e}")
-    return {"session": None, "scans": [], "updates": []}
+    """Load the JSON-shaped scanner state from the SQLite backing store."""
+    data = scanner_db.load_data()
+    log.debug(
+        f"Loaded scanner database - {len(data.get('scans', []))} scans, "
+        f"{len(data.get('updates', []))} updates on record"
+    )
+    return data
 
 
 def save_data(data):
-    _atomic_write_json(DATA_FILE, data)
-    log.debug("scanner_data.json saved")
+    """Persist changed rows and queue them for the background sync worker."""
+    scanner_db.save_data(data)
+    log.debug("scanner database saved")
 
 
 def save_settings(settings):
@@ -357,11 +363,19 @@ def save_settings(settings):
     log.debug("settings.json saved")
 
 
+GMT2 = timezone(timedelta(hours=2))
+
+
+def _now_gmt2():
+    """Current time in the fixed GMT+2 business timezone."""
+    return datetime.now(GMT2)
+
+
 def _utc_now_iso():
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
-def _write_scanner_app_status(running, session=None, settings=None, reason=None):
+def _write_scanner_app_status(running, session=None, settings=None, reason=None, data=None):
     """Write local scanner UI status for the support agent (no secrets)."""
     sess = session if isinstance(session, dict) else {}
     payload = {
@@ -375,6 +389,12 @@ def _write_scanner_app_status(running, session=None, settings=None, reason=None)
         "scanner_session_status_label": sess.get("status_label") or sess.get("status"),
         "ts": _utc_now_iso(),
     }
+    if isinstance(data, dict):
+        scans = data.get("scans") if isinstance(data.get("scans"), list) else []
+        payload["scanner_scan_count"] = len(scans)
+        last_scan = scans[-1] if scans else None
+        if isinstance(last_scan, dict):
+            payload["scanner_last_scan_time"] = last_scan.get("time")
     if reason:
         payload["reason"] = reason
     try:
@@ -430,11 +450,16 @@ def _sftp_makedirs(sftp, remote_dir):
 
 
 def _scan_date(scan):
-    """Return YYYYMMDD string for a scan from its id prefix (most reliable)."""
+    """Return YYYYMMDD for a scan, preferring the stored GMT+2 event date."""
+    local_date = str(scan.get("local_date_gmt2") or "").strip()
+    if len(local_date) == 10 and local_date[4] == "-" and local_date[7] == "-":
+        compact = local_date.replace("-", "")
+        if compact.isdigit():
+            return compact
     sid = scan.get("id", "")
     if len(sid) >= 8 and sid[:8].isdigit():
         return sid[:8]
-    return datetime.now().strftime("%Y%m%d")
+    return _now_gmt2().strftime("%Y%m%d")
 
 
 def build_daily_csv(scans, date_str):
@@ -618,7 +643,7 @@ def export_session_snapshot(data, settings, progress_cb=None):
     """
     sess      = data.get("session") or {}
     user_name = sess.get("user_name", "unknown").replace(" ", "_")
-    stamp     = datetime.now().strftime("%Y%m%d_%H%M%S")
+    stamp     = _now_gmt2().strftime("%Y%m%d_%H%M%S")
     filename  = f"{stamp}_{user_name}.csv"
 
     if progress_cb:
@@ -858,6 +883,9 @@ def git_checkout_and_pull(commit_hash):
             ".instance_id", "launcher.log", ".deps_installed",
             "support_agent.log", "support_agent_status.json", "scanner_app_status.json",
             "support_tray.log", ".support_agent.lock", ".support_tray.lock",
+            "scanner_data.db", "scanner_data.db-wal", "scanner_data.db-shm",
+            "scanner_sync.log", "scanner_sync_status.json",
+            ".scanner_sync.lock", ".scanner_sync_cycle.lock",
         ]
         for f in runtime_files:
             skip = subprocess.run(
@@ -967,7 +995,8 @@ class ScannerApp(tk.Tk):
         def beat():
             if not self.running:
                 return
-            _write_scanner_app_status(True, session=self.data.get("session"), settings=self.settings)
+            _write_scanner_app_status(True, session=self.data.get("session"),
+                                      settings=self.settings, data=self.data)
             self.after(30000, beat)
         self.after(500, beat)
 
@@ -1077,7 +1106,8 @@ class ScannerApp(tk.Tk):
     # -- Login view ------------------------------------------------------------
     def _show_login(self):
         self._clear()
-        _write_scanner_app_status(True, session=self.data.get("session"), settings=self.settings)
+        _write_scanner_app_status(True, session=self.data.get("session"),
+                                  settings=self.settings, data=self.data)
         self.geometry("420x300")
         log.debug("Rendering login screen")
 
@@ -1262,7 +1292,8 @@ class ScannerApp(tk.Tk):
             "status_label": self.user_status_label,
         }
         save_data(self.data)
-        _write_scanner_app_status(True, session=self.data.get("session"), settings=self.settings)
+        _write_scanner_app_status(True, session=self.data.get("session"),
+                                  settings=self.settings, data=self.data)
         log.info(f"Session saved for '{user_name}' (status='{status}'  label='{self.user_status_label}')")
         self._show_main()
         self._start_sync_loop()
@@ -1329,7 +1360,8 @@ class ScannerApp(tk.Tk):
     # -- Main view -------------------------------------------------------------
     def _show_main(self):
         self._clear()
-        _write_scanner_app_status(True, session=self.data.get("session"), settings=self.settings)
+        _write_scanner_app_status(True, session=self.data.get("session"),
+                                  settings=self.settings, data=self.data)
         self.geometry("820x620")
         self.unbind("<Return>")
         log.debug("Rendering main scanner screen")
@@ -1607,41 +1639,36 @@ class ScannerApp(tk.Tk):
     def _handle_run_daily_barcode(self):
         if self._sync_in_progress:
             log.info("RUN_DAILY ignored - sync already in progress")
-            self._scan_msg.config(text="Daily sync already running...", fg=WARNING)
+            self._scan_msg.config(text="Data sync already running...", fg=WARNING)
             return
 
-        sftp_cfg = (self.settings or {}).get("sftp") or {}
-        if not sftp_cfg.get("host"):
-            log.warning("RUN_DAILY rejected - SFTP not configured")
-            self._scan_msg.config(text="SFTP not configured - cannot run daily sync.", fg=DANGER)
+        config, error = scanner_sync.load_config()
+        if config is None:
+            log.warning(f"RUN_DAILY rejected - {error}")
+            self._scan_msg.config(text=f"Data sync unavailable: {error}", fg=DANGER)
             return
 
-        log.info("RUN_DAILY barcode scanned - starting manual daily sync")
+        log.info("RUN_DAILY barcode scanned - starting manual data sync/export")
         self._sync_in_progress = True
-        self._scan_msg.config(text="Running daily sync...", fg=WARNING)
+        self._scan_msg.config(text="Running data sync and export...", fg=WARNING)
 
         def do_sync():
             try:
-                synced_ids = {
-                    s.get("id") for s in self.data.get("scans", [])
-                    if s.get("result") == "ok" and _scan_date(s) < datetime.now().strftime("%Y%m%d")
-                }
-                success = run_hourly_sync(self.data, self.settings, wait=True)
-                if success and synced_ids:
-                    self.after(0, lambda ids=synced_ids: self._clear_synced_scans(ids))
+                success = scanner_sync.run_once()
 
                 def finish(ok=success):
                     self._sync_in_progress = False
                     if ok:
-                        self._scan_msg.config(text="Daily sync complete", fg=SUCCESS)
+                        self._scan_msg.config(text="Data sync/export complete", fg=SUCCESS)
                     else:
-                        self._scan_msg.config(text="Daily sync failed - check scanner.log", fg=DANGER)
+                        self._scan_msg.config(text="Data sync/export failed - check scanner_sync.log", fg=DANGER)
                 self.after(0, finish)
             except Exception as e:
-                log.error(f"Manual RUN_DAILY sync failed: {e}")
+                log.error(f"Manual data sync failed: {e}")
+
                 def finish_err():
                     self._sync_in_progress = False
-                    self._scan_msg.config(text=f"Daily sync error: {e}", fg=DANGER)
+                    self._scan_msg.config(text=f"Data sync error: {e}", fg=DANGER)
                 self.after(0, finish_err)
 
         threading.Thread(target=do_sync, daemon=True).start()
@@ -1670,8 +1697,8 @@ class ScannerApp(tk.Tk):
 
         # Record the attempt immediately
         upd = {
-            "id":      f"UPD-{datetime.now().strftime('%Y%m%d%H%M%S%f')}",
-            "time":    datetime.now().strftime("%H:%M:%S"),
+            "id":      f"UPD-{_now_gmt2().strftime('%Y%m%d%H%M%S%f')}",
+            "time":    _now_gmt2().strftime("%H:%M:%S"),
             "barcode": raw,
             "commit":  commit_hash,
             "result":  "pending",
@@ -1752,7 +1779,7 @@ class ScannerApp(tk.Tk):
         status_label = self.user_status_label or self.user_status
         log.debug(f"Batch barcode '{raw}' -> entity_id='{entity_id}'")
 
-        now  = datetime.now()
+        now  = _now_gmt2()
         scan = {
             "id":           f"{now.strftime('%Y%m%d%H%M%S%f')}-{entity_id}",
             "date":         now.strftime("%Y-%m-%d"),
@@ -1975,7 +2002,7 @@ class ScannerApp(tk.Tk):
         status_label = self.user_status_label or self.user_status
         log.debug(f"Box barcode '{raw}' -> entity_id='{entity_id}'")
 
-        now  = datetime.now()
+        now  = _now_gmt2()
         scan = {
             "id":           f"{now.strftime('%Y%m%d%H%M%S%f')}-{entity_id}",
             "type":         "box",
@@ -2105,7 +2132,7 @@ class ScannerApp(tk.Tk):
     # -- SBSS cache / local reservation helpers --------------------------------
     @staticmethod
     def _sbss_today():
-        return datetime.now().strftime("%Y%m%d")
+        return _now_gmt2().strftime("%Y%m%d")
 
     def _sbss_barcode_lock(self, barcode):
         """One lock per barcode so a burst of scans serialises resolution/reservation."""
@@ -2408,7 +2435,7 @@ class ScannerApp(tk.Tk):
         threading.Thread(target=loop, daemon=True).start()
 
     def _process_sbss_scan(self, barcode):
-        now = datetime.now()
+        now = _now_gmt2()
         try:
             with self._sbss_barcode_lock(barcode):
                 state = self._sbss_get_state(barcode, resolve=True)
@@ -2691,7 +2718,7 @@ class ScannerApp(tk.Tk):
 
     def _clear_expired_pending_scans(self):
         try:
-            cutoff = (datetime.now().date() - timedelta(days=7)).strftime("%Y%m%d")
+            cutoff = (_now_gmt2().date() - timedelta(days=7)).strftime("%Y%m%d")
         except Exception as e:
             log.warning("Could not compute pending-scan expiry cutoff: %s" % e)
             return
@@ -3279,51 +3306,14 @@ class ScannerApp(tk.Tk):
 
     # -- Sync loop -------------------------------------------------------------
     def _start_sync_loop(self):
-        existing = getattr(self, "_sync_loop_thread", None)
-        if existing and existing.is_alive():
-            log.debug("Sync loop already running - not starting another")
-            return
-
-        def do_sync():
-            try:
-                synced_ids = {s.get("id") for s in self.data.get("scans", [])
-                              if s.get("result") == "ok" and _scan_date(s) < datetime.now().strftime("%Y%m%d")}
-                success = run_hourly_sync(self.data, self.settings)
-                if success and synced_ids:
-                    self.after(0, lambda ids=synced_ids: self._clear_synced_scans(ids))
-            except Exception as e:
-                log.error(f"Sync loop run failed: {e}")
-
-        def loop():
-            if self.running and self.settings:
-                do_sync()
-            while self.running:
-                time.sleep(get_sync_interval(self.settings))
-                if not self.running:
-                    break
-                log.debug("Sync loop - running scheduled sync")
-                do_sync()
-
-        self._sync_loop_thread = threading.Thread(target=loop, daemon=True)
-        log.info(f"Sync loop started - interval={get_sync_interval(self.settings)}s")
-        self._sync_loop_thread.start()
+        # Data synchronization is handled by the independent scanner_sync.py
+        # worker so it continues while the scanner UI is closed.
+        log.debug("Legacy UI sync loop disabled - scanner_sync.py owns synchronization")
 
     def _clear_synced_scans(self, synced_ids):
-        today = datetime.now().strftime("%Y%m%d")
-        scans = self.data.get("scans", [])
-        remaining = [s for s in scans
-                    if not (s.get("id") in synced_ids and _scan_date(s) < today)]
-        removed = len(scans) - len(remaining)
-        if removed <= 0:
-            return
-        self.data["scans"] = remaining
-        try:
-            save_data(self.data)
-        except Exception as e:
-            log.error(f"Could not save after clearing synced scans: {e}")
-            return
-        log.info(f"Cleared {removed} synced scan(s) from local log")
-        self._refresh_scan_log_view()
+        # History is retained indefinitely in SQLite and on the server. Older
+        # callers must not physically remove successfully synced scans.
+        log.debug("Ignoring legacy synced-scan cleanup for %s row(s)", len(synced_ids or []))
 
     def _refresh_scan_log_view(self):
         if not getattr(self, "_tree", None):
@@ -3440,13 +3430,12 @@ class ScannerApp(tk.Tk):
             threading.Thread(target=self._reconnect_work, daemon=True).start()
 
     def _reconnect_work(self):
-        """Background job run once connectivity returns: retry pending + SFTP sync."""
+        """Background job run once connectivity returns: retry pending + data sync."""
         self._flush_pending_scans()
-        if self.settings:
-            try:
-                run_hourly_sync(self.data, self.settings)
-            except Exception as e:
-                log.error(f"Reconnect hourly sync failed: {e}")
+        try:
+            scanner_sync.run_once()
+        except Exception as e:
+            log.error(f"Reconnect data sync failed: {e}")
 
     # -- Connectivity debug mode ------------------------------------------------
     def _toggle_debug_connectivity(self):
@@ -3510,21 +3499,23 @@ class ScannerApp(tk.Tk):
         scans     = len(self.data.get("scans", []))
         if not messagebox.askyesno(
             "Sign out",
-            f"Sign out as {user_name}*\n\n"
-            f"A snapshot of {scans} scan(s) will be backed up.\n"
-            f"All scan history remains saved."
+            f"Sign out as {user_name}?\n\n"
+            f"{scans} scan(s) remain in the local database.\n"
+            f"Pending changes will be synchronized."
         ):
             return
 
         log.info(f"User signing out: {user_name}")
         self.unbind("<Return>")
-        export_data = dict(self.data)
 
         def do_export():
             def progress(msg):
                 self.after(0, lambda m=msg: self._show_export_overlay(m))
-            self.after(0, lambda: self._show_export_overlay("Saving snapshot..."))
-            export_session_snapshot(export_data, self.settings, progress_cb=progress)
+            self.after(0, lambda: self._show_export_overlay("Synchronizing data..."))
+            try:
+                scanner_sync.run_once()
+            except Exception as e:
+                log.warning(f"Session data sync/export failed: {e}")
             self.data["session"] = None
             save_data(self.data)
             self.api               = None
@@ -3544,7 +3535,6 @@ class ScannerApp(tk.Tk):
         self._dismiss_user_confirm_overlay()
         log.info(f"User switch confirmed - logging in as '{user['name']}'")
 
-        export_data            = dict(self.data)
         self.api               = None
         self.user_status       = None
         self.user_status_label = None
@@ -3553,8 +3543,11 @@ class ScannerApp(tk.Tk):
             def progress(msg):
                 self.after(0, lambda m=msg: self._show_export_overlay(m))
             self.after(0, lambda: self._show_export_overlay(
-                f"Saving snapshot before switching to {user['name']}..."))
-            export_session_snapshot(export_data, self.settings, progress_cb=progress)
+                f"Synchronizing data before switching to {user['name']}..."))
+            try:
+                scanner_sync.run_once()
+            except Exception as e:
+                log.warning(f"Session data sync/export failed: {e}")
             self.data["session"] = None
             save_data(self.data)
 

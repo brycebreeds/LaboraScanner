@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
+import scanner_sync
 import support_bootstrap as bootstrap
 import support_common as sc
 
@@ -133,6 +134,16 @@ def _read_support_status():
         return {}
 
 
+def _read_sync_status():
+    try:
+        if not sc.SYNC_STATUS_FILE.exists():
+            return {}
+        d = json.loads(sc.SYNC_STATUS_FILE.read_text(encoding="utf-8"))
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
 def _open_path(path):
     path = Path(path)
     if not path.exists():
@@ -174,6 +185,8 @@ class TrayController:
         self._snapshot_lock = threading.Lock()
         self.agent_stop_requested = False
         self._next_restart_at = 0.0
+        self.sync_stop_requested = False
+        self._next_sync_restart_at = 0.0
 
     # -- status ----------------------------------------------------------------
     def _snapshot(self, refresh=False):
@@ -204,6 +217,8 @@ class TrayController:
             state = "offline"
 
         scanner = sc.get_scanner_app_status().get("scanner_app_running")
+        sync_config, sync_error = scanner_sync.load_config()
+        sync_pids = bootstrap.sync_worker_pids()
         snapshot = {
             "state": state,
             "enabled": enabled,
@@ -213,6 +228,13 @@ class TrayController:
             "age": age,
             "scanner_running": scanner,
             "pids": pids,
+            "sync": {
+                "enabled": sync_config is not None,
+                "error": sync_error,
+                "running": bool(sync_pids),
+                "pids": sync_pids,
+                "status": _read_sync_status(),
+            },
         }
         with self._snapshot_lock:
             self._snapshot_cache = snapshot
@@ -274,6 +296,17 @@ class TrayController:
         st = self._snapshot()["status"]
         return f"Instance: {st.get('instance_id') or '-'}"
 
+    def _sync_text(self):
+        sync = self._snapshot()["sync"]
+        if not sync["enabled"]:
+            return f"Data sync: disabled ({sync.get('error') or 'not configured'})"
+        if sync["running"]:
+            pending = sync["status"].get("pending_changes")
+            if pending is None:
+                return "Data sync: running"
+            return f"Data sync: running ({pending} pending)"
+        return "Data sync: stopped"
+
     # -- callbacks -------------------------------------------------------------
     def _on_start(self, _icon, _item):
         try:
@@ -318,6 +351,52 @@ class TrayController:
             log.warning(f"Tray restart failed: {e}")
             self._notify(str(e), "Restart agent failed")
 
+    def _on_sync_start(self, _icon, _item):
+        try:
+            self.sync_stop_requested = False
+            config, error = scanner_sync.load_config()
+            if config is None:
+                self._notify(error, "Data sync unavailable")
+                return
+            if bootstrap.is_sync_worker_running():
+                self._notify("Data sync worker is already running")
+                return
+            ok, msg = bootstrap.start_sync_worker_now()
+            self._next_sync_restart_at = time.monotonic() + 10
+            log.info(f"Tray start data sync: {ok} - {msg}")
+            self._refresh_status()
+            self._notify(msg, "Start data sync")
+        except Exception as e:
+            log.warning(f"Tray data sync start failed: {e}")
+            self._notify(str(e), "Start data sync failed")
+
+    def _on_sync_stop(self, _icon, _item):
+        try:
+            self.sync_stop_requested = True
+            stopped = bootstrap.stop_sync_worker_processes()
+            msg = f"Stopped {stopped} data sync process(es)"
+            log.info(f"Tray stop data sync: {msg}")
+            self._refresh_status()
+            self._notify(msg, "Stop data sync")
+        except Exception as e:
+            log.warning(f"Tray data sync stop failed: {e}")
+            self._notify(str(e), "Stop data sync failed")
+
+    def _on_sync_restart(self, _icon, _item):
+        try:
+            self.sync_stop_requested = False
+            stopped = bootstrap.stop_sync_worker_processes()
+            time.sleep(0.5)
+            ok, msg = bootstrap.start_sync_worker_now()
+            self._next_sync_restart_at = time.monotonic() + 10
+            msg = f"Stopped {stopped}; {msg}"
+            log.info(f"Tray restart data sync: {ok} - {msg}")
+            self._refresh_status()
+            self._notify(msg, "Restart data sync")
+        except Exception as e:
+            log.warning(f"Tray data sync restart failed: {e}")
+            self._notify(str(e), "Restart data sync failed")
+
     def _on_reinstall(self, _icon, _item):
         try:
             ok, msg = bootstrap.ensure_startup_installed()
@@ -340,8 +419,8 @@ class TrayController:
             self._notify(msg, "Open status failed")
 
     def _on_quit(self, icon, _item):
-        # Deliberately leave the support agent running.
-        log.info("Tray controller closed; support agent left running")
+        # Deliberately leave the support agent and data-sync worker running.
+        log.info("Tray controller closed; support agent and data sync left running")
         self.stop_event.set()
         icon.stop()
 
@@ -358,6 +437,31 @@ class TrayController:
         self._next_restart_at = time.monotonic() + 10
         (log.info if ok else log.warning)(f"Initial support agent start: {ok} - {msg}")
 
+    def _ensure_sync_worker_running(self):
+        config, error = scanner_sync.load_config()
+        if config is None:
+            log.info(f"Data sync worker will not start: {error}")
+            return
+        if bootstrap.is_sync_worker_running():
+            log.info("Data sync worker is already running")
+            return
+        ok, msg = bootstrap.start_sync_worker_now()
+        self._next_sync_restart_at = time.monotonic() + 10
+        (log.info if ok else log.warning)(f"Initial data sync worker start: {ok} - {msg}")
+
+    def _restart_sync_worker_if_needed(self, snapshot):
+        sync = snapshot["sync"]
+        if not sync["enabled"] or sync["running"] or self.sync_stop_requested:
+            return
+        now = time.monotonic()
+        if now < self._next_sync_restart_at:
+            return
+        self._next_sync_restart_at = now + 10
+        ok, msg = bootstrap.start_sync_worker_now()
+        (log.info if ok else log.warning)(
+            f"Data sync worker was not running; supervisor restart: {ok} - {msg}"
+        )
+
     def _build_menu(self):
         return pystray.Menu(
             pystray.MenuItem(lambda _item: self._status_text(), None, enabled=False),
@@ -365,10 +469,15 @@ class TrayController:
             pystray.MenuItem(lambda _item: self._scanner_text(), None, enabled=False),
             pystray.MenuItem(lambda _item: self._heartbeat_text(), None, enabled=False),
             pystray.MenuItem(lambda _item: self._instance_text(), None, enabled=False),
+            pystray.MenuItem(lambda _item: self._sync_text(), None, enabled=False),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("Start agent", self._on_start),
             pystray.MenuItem("Stop agent", self._on_stop),
             pystray.MenuItem("Restart agent", self._on_restart),
+            pystray.Menu.SEPARATOR,
+            pystray.MenuItem("Start data sync", self._on_sync_start),
+            pystray.MenuItem("Stop data sync", self._on_sync_stop),
+            pystray.MenuItem("Restart data sync", self._on_sync_restart),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("Reinstall startup entry", self._on_reinstall),
             pystray.MenuItem("Open support log", self._on_open_log),
@@ -394,6 +503,7 @@ class TrayController:
             try:
                 snapshot = self._snapshot(refresh=True)
                 self._restart_agent_if_needed(snapshot)
+                self._restart_sync_worker_if_needed(snapshot)
                 if self.icon is not None:
                     self.icon.icon = create_icon(snapshot["state"])
             except Exception as e:
@@ -435,6 +545,13 @@ class TrayController:
                     (log.info if ok else log.warning)(f"Headless agent restart: {ok} - {msg}")
                 elif cfg is None:
                     log.debug(f"Support disabled: {err}")
+
+                sync_cfg, sync_err = scanner_sync.load_config()
+                if sync_cfg is not None and not self.sync_stop_requested and not bootstrap.is_sync_worker_running():
+                    ok, msg = bootstrap.start_sync_worker_now()
+                    (log.info if ok else log.warning)(f"Headless data sync restart: {ok} - {msg}")
+                elif sync_cfg is None:
+                    log.debug(f"Data sync disabled: {sync_err}")
             except Exception as e:
                 log.warning(f"Headless supervisor tick failed: {e}")
 
@@ -449,6 +566,7 @@ def main():
     controller = TrayController()
     try:
         controller._ensure_agent_running()
+        controller._ensure_sync_worker_running()
         if not controller.run():
             controller.headless_loop()
     except KeyboardInterrupt:

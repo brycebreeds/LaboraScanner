@@ -11,6 +11,7 @@ import support_common as sc
 
 AGENT_SCRIPT_NAME = "support_agent.py"
 TRAY_SCRIPT_NAME = "support_tray.py"
+SYNC_SCRIPT_NAME = "scanner_sync.py"
 TASK_NAME_WINDOWS = "LaboraScanner Support Agent"
 SHORTCUT_NAME_WINDOWS = "LaboraScanner Support Agent.lnk"
 
@@ -47,6 +48,10 @@ def _agent_command():
     return [_pythonw_executable(), str((sc.SCRIPT_DIR / AGENT_SCRIPT_NAME).resolve())]
 
 
+def _sync_command():
+    return [_pythonw_executable(), str((sc.SCRIPT_DIR / SYNC_SCRIPT_NAME).resolve())]
+
+
 def _kill_stale_lock_if_safe(path):
     if not path.exists():
         return
@@ -66,6 +71,8 @@ def _kill_stale_lock_if_safe(path):
 def _kill_stale_locks_if_safe():
     _kill_stale_lock_if_safe(sc.SUPPORT_LOCK_FILE)
     _kill_stale_lock_if_safe(sc.SUPPORT_TRAY_LOCK_FILE)
+    _kill_stale_lock_if_safe(sc.SYNC_LOCK_FILE)
+    _kill_stale_lock_if_safe(sc.SYNC_LOCK_FILE.with_name(".scanner_sync_cycle.lock"))
 
 
 def _process_pids_by_script(script_name):
@@ -136,12 +143,20 @@ def supervisor_pids():
     return _process_pids_by_script(TRAY_SCRIPT_NAME)
 
 
+def sync_worker_pids():
+    return _process_pids_by_script(SYNC_SCRIPT_NAME)
+
+
 def is_agent_running():
     return bool(agent_pids())
 
 
 def is_supervisor_running():
     return bool(supervisor_pids())
+
+
+def is_sync_worker_running():
+    return bool(sync_worker_pids())
 
 
 def _stop_pids(pids):
@@ -184,6 +199,15 @@ def stop_supervisor_processes():
     return stopped
 
 
+def stop_sync_worker_processes():
+    """Best-effort stop of the independent scanner data-sync worker."""
+    pids = sync_worker_pids()
+    stopped = _stop_pids(pids)
+    _wait_for_exit(pids)
+    _kill_stale_lock_if_safe(sc.SYNC_LOCK_FILE)
+    return stopped
+
+
 def _spawn_detached(cmd):
     creationflags = 0
     startupinfo = None
@@ -204,6 +228,11 @@ def _spawn_detached(cmd):
 def start_agent_now():
     ok, msg = _spawn_detached(_agent_command())
     return ok, f"agent {msg}"
+
+
+def start_sync_worker_now():
+    ok, msg = _spawn_detached(_sync_command())
+    return ok, f"data sync worker {msg}"
 
 
 def start_supervisor_now():
@@ -421,6 +450,10 @@ def bootstrap_support_agent(reason="manual", logger=None, stop_supervisor=True):
         stopped = stop_supervisor_processes()
         if logger and stopped:
             logger.info(f"Stopped {stopped} existing support supervisor process(es)")
+
+    stopped = stop_sync_worker_processes()
+    if logger and stopped:
+        logger.info(f"Stopped {stopped} existing data sync worker process(es)")
 
     stopped = stop_agent_processes()
     if logger and stopped:

@@ -19,12 +19,17 @@ SETTINGS_FILE = SCRIPT_DIR / "settings.json"
 SECRETS_FILE = SCRIPT_DIR / "secrets.json"
 INSTANCE_FILE = SCRIPT_DIR / ".instance_id"
 DATA_FILE = SCRIPT_DIR / "scanner_data.json"
+DB_FILE = SCRIPT_DIR / "scanner_data.db"
 BACKUP_DIR = SCRIPT_DIR / "backups"
+EXPORT_DIR = SCRIPT_DIR / "exports"
 SUPPORT_LOG_FILE = SCRIPT_DIR / "support_agent.log"
 SUPPORT_STATUS_FILE = SCRIPT_DIR / "support_agent_status.json"
 SUPPORT_LOCK_FILE = SCRIPT_DIR / ".support_agent.lock"
 SUPPORT_TRAY_LOG_FILE = SCRIPT_DIR / "support_tray.log"
 SUPPORT_TRAY_LOCK_FILE = SCRIPT_DIR / ".support_tray.lock"
+SYNC_LOG_FILE = SCRIPT_DIR / "scanner_sync.log"
+SYNC_STATUS_FILE = SCRIPT_DIR / "scanner_sync_status.json"
+SYNC_LOCK_FILE = SCRIPT_DIR / ".scanner_sync.lock"
 SCANNER_APP_STATUS_FILE = SCRIPT_DIR / "scanner_app_status.json"
 
 DEFAULT_TOPIC_PREFIX = "labora/support"
@@ -248,6 +253,8 @@ def list_allowed_files():
         ("support_agent.log", SCRIPT_DIR / "support_agent.log", False),
         ("support_agent_status.json", SCRIPT_DIR / "support_agent_status.json", False),
         ("support_tray.log", SCRIPT_DIR / "support_tray.log", False),
+        ("scanner_sync.log", SCRIPT_DIR / "scanner_sync.log", False),
+        ("scanner_sync_status.json", SCRIPT_DIR / "scanner_sync_status.json", False),
         ("scanner_app_status.json", SCRIPT_DIR / "scanner_app_status.json", False),
     ]
     for name, path, redacted in fixed:
@@ -310,6 +317,8 @@ def resolve_allowed_file(name: str):
         "support_agent.log": SCRIPT_DIR / "support_agent.log",
         "support_agent_status.json": SCRIPT_DIR / "support_agent_status.json",
         "support_tray.log": SCRIPT_DIR / "support_tray.log",
+        "scanner_sync.log": SCRIPT_DIR / "scanner_sync.log",
+        "scanner_sync_status.json": SCRIPT_DIR / "scanner_sync_status.json",
         "scanner_app_status.json": SCRIPT_DIR / "scanner_app_status.json",
     }
     if normalized in fixed:
@@ -456,19 +465,9 @@ def get_app_info(instance_id, agent_version=None):
     # The scanner app status file has its own `ts`; never let that overwrite
     # the support agent heartbeat timestamp.
     info["ts"] = utc_now()
-    try:
-        if DATA_FILE.exists():
-            d = json.loads(DATA_FILE.read_text(encoding="utf-8"))
-            if isinstance(d, dict):
-                session = d.get("session") if isinstance(d.get("session"), dict) else {}
-                scans = d.get("scans") if isinstance(d.get("scans"), list) else []
-                last_scan = scans[-1] if scans else None
-                info["scanner_session_user"] = session.get("user_name")
-                info["scanner_session_station"] = session.get("station")
-                info["scanner_last_scan_time"] = (last_scan or {}).get("time") if isinstance(last_scan, dict) else None
-                info["scanner_scan_count"] = len(scans)
-    except Exception:
-        pass
+    # scanner_data.json is now only a frozen migration source. Live session,
+    # scan count and last-scan fields come from scanner_app_status.json via
+    # the merge above; do not overwrite them with stale JSON values.
     return info
 
 
