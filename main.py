@@ -1173,6 +1173,10 @@ class ScannerApp(tk.Tk):
             log.info(secrets_msg)
         else:
             log.warning(f"Could not restore secrets.json from git: {secrets_msg}")
+        try:
+            self.title(f"LABORA Barcode Scanner - {self._display_instance_id()}")
+        except Exception:
+            pass
         # Bootstrap the support supervisor before settings validation: a bad or
         # missing baseurl must not prevent unattended support from starting.
         _bootstrap_support_agent_async("startup")
@@ -1253,6 +1257,46 @@ class ScannerApp(tk.Tk):
             bordercolor=BORDER, arrowcolor=GRAY_400,
             relief="flat")
 
+    # -- Instance identity display ---------------------------------------------
+    def _display_instance_id(self):
+        """Instance id for support, available even when settings failed."""
+        iid = (getattr(self, "settings", None) or {}).get("instance_id")
+        if iid:
+            return str(iid)
+        try:
+            if INSTANCE_FILE.exists():
+                value = INSTANCE_FILE.read_text(encoding="utf-8").strip()
+                if value:
+                    return value
+        except Exception:
+            pass
+        return "unknown"
+
+    def _copy_instance_id(self, value):
+        try:
+            self.clipboard_clear()
+            self.clipboard_append(value)
+            log.info(f"Instance id copied to clipboard: {value}")
+        except Exception as e:
+            log.warning(f"Could not copy instance id: {e}")
+
+    def _instance_id_label(self, parent, bg, fg, prefix="ID"):
+        """Small click-to-copy instance id label."""
+        iid = self._display_instance_id()
+        text = f"{prefix}: {iid}"
+        lbl = tk.Label(parent, text=text, font=FONT_XS, bg=bg, fg=fg, cursor="hand2")
+
+        def on_click(_event=None):
+            self._copy_instance_id(iid)
+            try:
+                lbl.config(text=f"{text} (copied)")
+                self.after(1200, lambda: lbl.winfo_exists() and lbl.config(text=text))
+            except Exception:
+                pass
+
+        lbl.bind("<Button-1>", on_click)
+        return lbl
+
     # -- Settings error --------------------------------------------------------
     def _show_settings_error(self, msg):
         self._clear()
@@ -1266,6 +1310,7 @@ class ScannerApp(tk.Tk):
                  wraplength=400, justify="left").pack(anchor="w", pady=(0, 12))
         tk.Label(f, text=f"Expected: {SETTINGS_FILE}\nsecrets:  {SECRETS_FILE}",
                  font=FONT_XS, bg=WHITE, fg=TEXT_MUTED, justify="left").pack(anchor="w")
+        self._instance_id_label(f, bg=WHITE, fg=TEXT_MUTED, prefix="instance").pack(anchor="w")
 
     # -- Login view ------------------------------------------------------------
     def _show_login(self):
@@ -1305,6 +1350,9 @@ class ScannerApp(tk.Tk):
         self._login_btn = ttk.Button(card, text="Sign in", style="Accent.TButton",
                                      command=self._do_login, state="disabled")
         self._login_btn.pack(fill="x")
+
+        self._instance_id_label(card, bg=WHITE, fg=TEXT_MUTED,
+                                prefix="Instance").pack(anchor="w", pady=(12, 0))
 
         self._login_barcode_buffer = ""
         self.bind_all("<Key>", self._global_login_intercept)
@@ -1553,6 +1601,10 @@ class ScannerApp(tk.Tk):
             if not self._git_version_check_started:
                 self._git_version_check_started = True
                 threading.Thread(target=self._check_git_version_latest, daemon=True).start()
+
+        # Instance id: support needs it to map a machine to its records.
+        self._instance_id_label(topbar, bg=ACCENT, fg="#f0a0a0").pack(
+            side="left", padx=(12, 0), pady=9)
 
         right_top = tk.Frame(topbar, bg=ACCENT)
         right_top.pack(side="right")
