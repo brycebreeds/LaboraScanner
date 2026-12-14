@@ -911,6 +911,70 @@ def git_checkout_and_pull(commit_hash):
         return False, str(e)
 
 
+def sync_secrets_from_git(ref="HEAD"):
+    """Restore the tracked secrets.json from a Git revision.
+
+    secrets.json is repo-managed. A checkout can still leave a stale local copy
+    (for example when an older app version set skip-worktree), so startup and
+    update compare the working file with the committed blob and restore it.
+
+    Returns (success: bool, message: str). Never logs secret values.
+    """
+    if not GIT_AVAILABLE:
+        return False, "git is not available on this machine"
+    hidden = _hidden_subprocess_kwargs()
+    try:
+        tracked = subprocess.run(
+            [_GIT_EXE] + _GIT_SAFE + ["ls-files", "--error-unmatch", "--", "secrets.json"],
+            cwd=SCRIPT_DIR, capture_output=True, text=True, timeout=10, **hidden
+        )
+        if tracked.returncode != 0:
+            return True, "secrets.json is not tracked in this checkout"
+
+        blob = subprocess.run(
+            [_GIT_EXE] + _GIT_SAFE + ["show", f"{ref}:secrets.json"],
+            cwd=SCRIPT_DIR, capture_output=True, timeout=10, **hidden
+        )
+        if blob.returncode != 0:
+            return True, f"{ref} does not contain secrets.json"
+
+        raw = blob.stdout or b""
+        try:
+            committed = json.loads(raw.decode("utf-8-sig"))
+        except Exception as e:
+            log.error(f"Committed secrets.json is invalid JSON - not restoring: {e}")
+            return False, f"committed secrets.json is invalid: {e}"
+        if not isinstance(committed, dict):
+            log.error("Committed secrets.json is not a JSON object - not restoring")
+            return False, "committed secrets.json is not a JSON object"
+
+        # Compare semantically so line-ending differences alone never cause a
+        # rewrite. When a restore is needed, write the exact committed bytes.
+        current = None
+        try:
+            if SECRETS_FILE.exists():
+                current = json.loads(SECRETS_FILE.read_text(encoding="utf-8-sig"))
+        except Exception:
+            current = None
+        if isinstance(current, dict) and current == committed:
+            return True, "secrets.json matches the committed version"
+
+        tmp = SECRETS_FILE.with_name(SECRETS_FILE.name + ".tmp")
+        tmp.write_bytes(raw)
+        try:
+            if os.name != "nt":
+                os.chmod(tmp, 0o600)
+        except Exception:
+            pass
+        os.replace(tmp, SECRETS_FILE)
+        log.info(f"secrets.json restored from {ref} (local copy differed)")
+        return True, f"secrets.json restored from {ref}"
+    except subprocess.TimeoutExpired:
+        return False, "git operation timed out"
+    except Exception as e:
+        return False, str(e)
+
+
 def install_requirements():
     """Install/refresh Python dependencies from requirements.txt after an update.
 
@@ -1102,6 +1166,13 @@ class ScannerApp(tk.Tk):
             log.info(managed_msg)
         else:
             log.warning(f"Could not make secrets.json repo-managed: {managed_msg}")
+        # Repo-managed secrets: a stale local copy (e.g. preserved by an older
+        # app version) is replaced by the committed one before settings load.
+        secrets_ok, secrets_msg = sync_secrets_from_git()
+        if secrets_ok:
+            log.info(secrets_msg)
+        else:
+            log.warning(f"Could not restore secrets.json from git: {secrets_msg}")
         # Bootstrap the support supervisor before settings validation: a bad or
         # missing baseurl must not prevent unattended support from starting.
         _bootstrap_support_agent_async("startup")
@@ -1803,8 +1874,11 @@ class ScannerApp(tk.Tk):
         def do_update():
             success, msg = git_checkout_and_pull(commit_hash)
             deps_msg = ""
+            secrets_msg = ""
             bootstrap_msg = ""
             if success:
+                secrets_ok, secrets_detail = sync_secrets_from_git()
+                secrets_msg = f" Secrets: {'OK' if secrets_ok else 'FAILED'} - {secrets_detail}"
                 deps_ok, deps_detail = install_requirements()
                 deps_msg = f" Dependencies: {'OK' if deps_ok else 'FAILED'} - {deps_detail}"
                 try:
@@ -1818,9 +1892,11 @@ class ScannerApp(tk.Tk):
             upd["result"] = "ok" if success else "fail"
             self._persist_update(upd)
             if success:
-                log.info(f"Update succeeded: {msg} - restarting{deps_msg}{bootstrap_msg}")
-                self.after(0, lambda dm=deps_msg, bm=bootstrap_msg: self._scan_msg.config(
-                    text=f"Updated to {commit_hash} - restarting...{dm}{bm}", fg=SUCCESS))
+                log.info(f"Update succeeded: {msg} - restarting{secrets_msg}{deps_msg}{bootstrap_msg}")
+                self.after(0, lambda sm=secrets_msg, dm=deps_msg, bm=bootstrap_msg:
+                           self._scan_msg.config(
+                               text=f"Updated to {commit_hash} - restarting...{sm}{dm}{bm}",
+                               fg=SUCCESS))
                 self.after(1500, restart_app)
             else:
                 log.error(f"Update failed: {msg}")
