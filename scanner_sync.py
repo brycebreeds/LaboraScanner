@@ -47,6 +47,14 @@ DEFAULT_MAX_BATCH_CHANGES = 500
 MAX_EXPORT_DATES_PER_RUN = 7
 MAX_SYNC_BATCHES_PER_CYCLE = 20
 
+# Event-driven cadence: poll the local outbox often (no network), debounce a
+# burst of scans, and run the daily/backup work on a slower cadence.
+POLL_SECONDS = 5
+DEBOUNCE_SECONDS = 3
+ARTIFACT_INTERVAL_SECONDS = 60
+CONFIG_RELOAD_SECONDS = 60
+BACKOFF_STEPS_SECONDS = (30, 60, 120, 300)
+
 SCAN_EXPORT_FIELDS = [
     "id", "type", "event_at_utc", "local_date_gmt2", "local_time_gmt2",
     "date", "time", "user_name", "batch_id", "entity_id", "shoe", "size",
@@ -153,6 +161,14 @@ class SyncLock:
             self.fd = None
 
 
+def _clamp_int(value, minimum, maximum, default):
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return default
+    return max(minimum, min(maximum, number))
+
+
 def load_config():
     secrets = sc.load_secrets()
     raw = secrets.get("scanner_sync")
@@ -198,7 +214,13 @@ def load_config():
     return {
         "api_url": api_url,
         "secret": secret,
+        # Legacy setting, now used as the retry backoff cap.
         "interval_seconds": interval,
+        "poll_seconds": _clamp_int(raw.get("poll_seconds"), 2, 60, POLL_SECONDS),
+        "debounce_seconds": _clamp_int(raw.get("debounce_seconds"), 0, 60, DEBOUNCE_SECONDS),
+        "artifact_interval_seconds": _clamp_int(
+            raw.get("artifact_interval_seconds"), 30, 3600, ARTIFACT_INTERVAL_SECONDS
+        ),
         "timezone": timezone(timedelta(hours=offset_hours)),
         "timezone_offset_hours": offset_hours,
         "retention_hours": retention_hours,
@@ -602,15 +624,68 @@ def sync_changes(store, config, instance_id):
         return False
 
 
-def run_once():
+def _sync_drain(store, config, instance_id):
+    """Send every pending batch, bounded per call.
+
+    An import or a long offline period can leave thousands of rows; draining
+    several batches per call clears them quickly without unbounded work.
+    """
+    ok = True
+    for _ in range(MAX_SYNC_BATCHES_PER_CYCLE):
+        if not store.pending_changes(1):
+            break
+        if not sync_changes(store, config, instance_id):
+            ok = False
+            break
+    return ok
+
+
+def _artifact_work(store, config, instance_id):
+    """Create/upload missing daily exports and today's full backup."""
+    export_ok = _process_daily_exports(store, config, instance_id)
+    backup_ok = _process_full_backup(store, config, instance_id)
+    _cleanup_local_artifacts(store, config)
+    return bool(export_ok and backup_ok)
+
+
+def _try_cycle(fn):
+    """Run fn while holding the cross-process cycle lock.
+
+    Returns None when another process (for example the UI's manual sync) is
+    already running a cycle.
+    """
     cycle_lock = SyncLock(sc.SYNC_LOCK_FILE.with_name(".scanner_sync_cycle.lock"))
     if not cycle_lock.acquire():
-        log.info("Another scanner sync cycle is already running")
-        return False
+        return None
     try:
-        return _run_once_locked()
+        return fn()
     finally:
         cycle_lock.release()
+
+
+def _write_runtime_status(store, instance_id, sync_ok=None, artifact_ok=None):
+    state = store.sync_state()
+    fields = {
+        "configured": True,
+        "running": True,
+        "instance_id": instance_id,
+        "pending_changes": state["pending_changes"],
+        "last_successful_sync": state["last_successful_sync"],
+        "last_sync_error": state["last_sync_error"],
+    }
+    if sync_ok is not None:
+        fields["last_run_ok"] = bool(sync_ok)
+    if artifact_ok is not None:
+        fields["last_artifact_error"] = None if artifact_ok else "artifact upload failed"
+    _write_status(**fields)
+
+
+def run_once():
+    result = _try_cycle(_run_once_locked)
+    if result is None:
+        log.info("Another scanner sync cycle is already running")
+        return False
+    return result
 
 
 def _run_once_locked():
@@ -622,32 +697,10 @@ def _run_once_locked():
 
     instance_id = sc.get_or_create_instance_id(log)
     store = scanner_db.get_store()
-    # Drain the outbox in bounded batches: an import or a long offline period
-    # can leave thousands of rows, and one batch per two minutes would take
-    # hours to clear.
-    sync_ok = True
-    for _ in range(MAX_SYNC_BATCHES_PER_CYCLE):
-        if not store.pending_changes(1):
-            break
-        if not sync_changes(store, config, instance_id):
-            sync_ok = False
-            break
-    export_ok = _process_daily_exports(store, config, instance_id)
-    backup_ok = _process_full_backup(store, config, instance_id)
-    _cleanup_local_artifacts(store, config)
-
-    state = store.sync_state()
-    _write_status(
-        configured=True,
-        running=True,
-        instance_id=instance_id,
-        pending_changes=state["pending_changes"],
-        last_successful_sync=state["last_successful_sync"],
-        last_sync_error=state["last_sync_error"],
-        last_run_ok=bool(sync_ok and export_ok and backup_ok),
-        last_artifact_error=None if export_ok and backup_ok else "artifact upload failed",
-    )
-    return bool(sync_ok and export_ok and backup_ok)
+    sync_ok = _sync_drain(store, config, instance_id)
+    artifact_ok = _artifact_work(store, config, instance_id)
+    _write_runtime_status(store, instance_id, sync_ok=sync_ok, artifact_ok=artifact_ok)
+    return bool(sync_ok and artifact_ok)
 
 
 def main():
@@ -678,16 +731,77 @@ def main():
             _write_status(configured=False, running=False, last_error=error)
             log.info("Scanner sync disabled: %s", error)
             return 0
-        interval = config["interval_seconds"]
+
+        if args.once:
+            run_once()
+            return 0
+
+        store = scanner_db.get_store()
+        instance_id = sc.get_or_create_instance_id(log)
+        pending_since = None
+        next_sync_at = 0.0
+        next_artifact_at = 0.0
+        next_config_reload = 0.0
+        backoff_index = 0
+
+        log.info(
+            "Data sync worker started - poll=%ss debounce=%ss artifacts=%ss",
+            config["poll_seconds"], config["debounce_seconds"],
+            config["artifact_interval_seconds"],
+        )
+
         while not stop_event.is_set():
+            now = time.monotonic()
+
+            if now >= next_config_reload:
+                fresh, _fresh_err = load_config()
+                if fresh is not None:
+                    config = fresh
+                next_config_reload = now + CONFIG_RELOAD_SECONDS
+
             try:
-                run_once()
+                pending = bool(store.pending_changes(1))
             except Exception as e:
-                log.exception("Scanner sync cycle failed: %s", e)
-                _write_status(configured=True, running=True, last_error=str(e))
-            if args.once:
-                break
-            stop_event.wait(interval)
+                log.warning(f"Could not read local outbox: {e}")
+                pending = False
+
+            if pending:
+                if pending_since is None:
+                    pending_since = now
+            else:
+                pending_since = None
+                next_sync_at = 0.0
+                backoff_index = 0
+
+            if (pending and now >= next_sync_at
+                    and (now - pending_since) >= config["debounce_seconds"]):
+                result = _try_cycle(lambda: _sync_drain(store, config, instance_id))
+                if result is None:
+                    # The UI holds the cycle lock; retry on the next poll.
+                    next_sync_at = now + config["poll_seconds"]
+                elif result:
+                    backoff_index = 0
+                    next_sync_at = 0.0
+                    _write_runtime_status(store, instance_id, sync_ok=True)
+                else:
+                    delay = min(
+                        BACKOFF_STEPS_SECONDS[min(backoff_index, len(BACKOFF_STEPS_SECONDS) - 1)],
+                        max(BACKOFF_STEPS_SECONDS[0], int(config["interval_seconds"])),
+                    )
+                    backoff_index += 1
+                    next_sync_at = now + delay
+                    log.warning(f"Data sync failed; retrying in {delay}s")
+                    _write_runtime_status(store, instance_id, sync_ok=False)
+
+            if now >= next_artifact_at:
+                result = _try_cycle(lambda: _artifact_work(store, config, instance_id))
+                if result is None:
+                    next_artifact_at = now + config["poll_seconds"]
+                else:
+                    _write_runtime_status(store, instance_id, artifact_ok=result)
+                    next_artifact_at = now + config["artifact_interval_seconds"]
+
+            stop_event.wait(config["poll_seconds"])
     finally:
         _write_status(running=False)
         lock.release()
