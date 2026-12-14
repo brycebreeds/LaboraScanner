@@ -1,0 +1,443 @@
+import os
+import platform
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import support_common as sc
+
+AGENT_SCRIPT_NAME = "support_agent.py"
+TRAY_SCRIPT_NAME = "support_tray.py"
+TASK_NAME_WINDOWS = "LaboraScanner Support Agent"
+SHORTCUT_NAME_WINDOWS = "LaboraScanner Support Agent.lnk"
+
+
+def _run_hidden(args, **kwargs):
+    """Run helper commands without flashing a Windows console window."""
+    options = sc.subprocess_no_window_kwargs()
+    options.update(kwargs)
+    return subprocess.run(args, **options)
+
+
+def _pythonw_executable():
+    exe = Path(sys.executable)
+    if os.name == "nt" and exe.name.lower() == "python.exe":
+        cand = exe.with_name("pythonw.exe")
+        if cand.exists():
+            return str(cand)
+    return str(exe)
+
+
+def _startup_script_path():
+    """Startup should launch the tray supervisor, with a bare-agent fallback."""
+    tray = sc.SCRIPT_DIR / TRAY_SCRIPT_NAME
+    if tray.exists():
+        return tray.resolve()
+    return (sc.SCRIPT_DIR / AGENT_SCRIPT_NAME).resolve()
+
+
+def startup_command():
+    return [_pythonw_executable(), str(_startup_script_path())]
+
+
+def _agent_command():
+    return [_pythonw_executable(), str((sc.SCRIPT_DIR / AGENT_SCRIPT_NAME).resolve())]
+
+
+def _kill_stale_lock_if_safe(path):
+    if not path.exists():
+        return
+    try:
+        pid_text = path.read_text(encoding="utf-8", errors="ignore").strip()
+        pid = int(pid_text) if pid_text.isdigit() else None
+    except Exception:
+        pid = None
+    if pid and sc._pid_is_running(pid):
+        return
+    try:
+        path.unlink()
+    except Exception:
+        pass
+
+
+def _kill_stale_locks_if_safe():
+    _kill_stale_lock_if_safe(sc.SUPPORT_LOCK_FILE)
+    _kill_stale_lock_if_safe(sc.SUPPORT_TRAY_LOCK_FILE)
+
+
+def _process_pids_by_script(script_name):
+    """Find PIDs whose command line references this install's script."""
+    full = str((sc.SCRIPT_DIR / script_name).resolve()).lower()
+    name = script_name.lower()
+    me = os.getpid()
+    pids = set()
+
+    if os.name == "nt":
+        try:
+            ps = r"""
+$full = '%s'
+$name = '%s'
+$self = $PID
+Get-CimInstance Win32_Process | Where-Object {
+  $_.ProcessId -ne $self -and
+  $_.Name -match '^(python|pythonw|py)[0-9.]*\.exe$' -and
+  $_.CommandLine -and
+  $_.CommandLine -notmatch '(?i)(^|\s)-c(\s|$)' -and
+  $_.CommandLine -notmatch '(?i)(^|\s)-m\s+(py_compile|compileall)(\s|$)' -and (
+    $_.CommandLine.ToLower().Contains($full) -or $_.CommandLine.ToLower().Contains($name)
+  )
+} | ForEach-Object { $_.ProcessId }
+""" % (
+                full.replace("'", "''"),
+                name.replace("'", "''"),
+            )
+            r = _run_hidden(["powershell", "-NoProfile", "-Command", ps], capture_output=True, text=True, timeout=20)
+            for line in (r.stdout or "").splitlines():
+                line = line.strip()
+                if line.isdigit() and int(line) != me:
+                    pids.add(int(line))
+        except Exception:
+            pass
+    else:
+        try:
+            r = _run_hidden(["ps", "-eo", "pid=,comm=,args="], capture_output=True, text=True, timeout=10)
+            for line in (r.stdout or "").splitlines():
+                parts = line.strip().split(None, 2)
+                if len(parts) < 3 or not parts[0].isdigit():
+                    continue
+                pid = int(parts[0])
+                if pid == me:
+                    continue
+                comm = parts[1].lower()
+                if not re.fullmatch(r"(python|py)[0-9.]*", comm):
+                    continue
+                args = parts[2]
+                if re.search(r"(^|\s)-c(\s|$)", args) or re.search(
+                    r"(^|\s)-m\s+(py_compile|compileall)(\s|$)", args, re.IGNORECASE
+                ):
+                    continue
+                low = args.lower()
+                if full in low or name in low:
+                    pids.add(pid)
+        except Exception:
+            pass
+
+    return sorted(pids)
+
+
+def agent_pids():
+    return _process_pids_by_script(AGENT_SCRIPT_NAME)
+
+
+def supervisor_pids():
+    return _process_pids_by_script(TRAY_SCRIPT_NAME)
+
+
+def is_agent_running():
+    return bool(agent_pids())
+
+
+def is_supervisor_running():
+    return bool(supervisor_pids())
+
+
+def _stop_pids(pids):
+    stopped = 0
+    for pid in pids:
+        try:
+            os.kill(pid, 15)
+            stopped += 1
+        except Exception:
+            pass
+    return stopped
+
+
+def _wait_for_exit(pids, timeout=5.0):
+    """Wait briefly so a replacement process does not lose the lock race."""
+    deadline = time.monotonic() + timeout
+    pending = {int(pid) for pid in pids}
+    while pending and time.monotonic() < deadline:
+        pending = {pid for pid in pending if sc._pid_is_running(pid)}
+        if pending:
+            time.sleep(0.1)
+    return not pending
+
+
+def stop_agent_processes():
+    """Best-effort stop of running support agent processes for this install."""
+    pids = agent_pids()
+    stopped = _stop_pids(pids)
+    _wait_for_exit(pids)
+    _kill_stale_lock_if_safe(sc.SUPPORT_LOCK_FILE)
+    return stopped
+
+
+def stop_supervisor_processes():
+    """Best-effort stop of running tray/headless supervisor processes."""
+    pids = supervisor_pids()
+    stopped = _stop_pids(pids)
+    _wait_for_exit(pids)
+    _kill_stale_lock_if_safe(sc.SUPPORT_TRAY_LOCK_FILE)
+    return stopped
+
+
+def _spawn_detached(cmd):
+    creationflags = 0
+    startupinfo = None
+    if os.name == "nt":
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
+        startupinfo = subprocess.STARTUPINFO()
+        startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    env = os.environ.copy()
+    env.setdefault("LABORA_ROOT", str(sc.SCRIPT_DIR))
+    try:
+        subprocess.Popen(cmd, cwd=str(sc.SCRIPT_DIR), env=env,
+                         creationflags=creationflags, startupinfo=startupinfo)
+        return True, "started"
+    except Exception as e:
+        return False, str(e)
+
+
+def start_agent_now():
+    ok, msg = _spawn_detached(_agent_command())
+    return ok, f"agent {msg}"
+
+
+def start_supervisor_now():
+    ok, msg = _spawn_detached(startup_command())
+    label = TRAY_SCRIPT_NAME if (sc.SCRIPT_DIR / TRAY_SCRIPT_NAME).exists() else AGENT_SCRIPT_NAME
+    return ok, f"{label} {msg}"
+
+
+def _windows_startup_shortcut_path():
+    appdata = os.environ.get("APPDATA") or str(Path.home() / "AppData" / "Roaming")
+    startup_dir = Path(appdata) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup"
+    return startup_dir / SHORTCUT_NAME_WINDOWS
+
+
+def _remove_windows_startup_shortcut():
+    try:
+        lnk = _windows_startup_shortcut_path()
+        if lnk.exists():
+            lnk.unlink()
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def install_startup_windows():
+    pythonw, script = startup_command()
+    task = TASK_NAME_WINDOWS
+    # Try Task Scheduler first (no admin in most cases).
+    tr = f'"{pythonw}" "{script}"'
+    cmd = [
+        "schtasks", "/Create",
+        "/TN", task,
+        "/SC", "ONLOGON",
+        "/TR", tr,
+        "/F",
+    ]
+    r = _run_hidden(cmd, capture_output=True, text=True, timeout=20)
+    if r.returncode == 0:
+        _remove_windows_startup_shortcut()
+        return True, f"scheduled task installed: {task}"
+
+    # Fallback: per-user Startup folder shortcut (no admin required).
+    try:
+        lnk = _windows_startup_shortcut_path()
+        lnk.parent.mkdir(parents=True, exist_ok=True)
+        ps = r"""
+$ws = New-Object -ComObject WScript.Shell
+$sc = $ws.CreateShortcut('%s')
+$sc.TargetPath = '%s'
+$sc.Arguments = '"%s"'
+$sc.WorkingDirectory = '%s'
+$sc.Description = 'LaboraScanner unattended support agent supervisor'
+$sc.Save()
+""" % (
+            str(lnk).replace("'", "''"),
+            pythonw.replace("'", "''"),
+            script.replace("'", "''"),
+            str(sc.SCRIPT_DIR).replace("'", "''"),
+        )
+        ps_r = _run_hidden(["powershell", "-NoProfile", "-Command", ps], capture_output=True, text=True, timeout=20)
+        if ps_r.returncode != 0:
+            raise RuntimeError((ps_r.stderr or ps_r.stdout or "shortcut creation failed").strip())
+        return True, f"startup shortcut installed: {lnk} (task failed: {(r.stderr or r.stdout or '').strip()})"
+    except Exception as e:
+        return False, f"schtasks failed: {(r.stderr or r.stdout or '').strip()}; startup shortcut failed: {e}"
+
+
+def start_installed_agent():
+    """Start the installed startup entry now (or direct-start its supervisor)."""
+    sysname = platform.system()
+    if sysname == "Windows":
+        task = TASK_NAME_WINDOWS
+        q = _run_hidden(["schtasks", "/Query", "/TN", task], capture_output=True, text=True, timeout=20)
+        if q.returncode == 0:
+            _run_hidden(["schtasks", "/End", "/TN", task], capture_output=True, text=True, timeout=20)
+            r = _run_hidden(["schtasks", "/Run", "/TN", task], capture_output=True, text=True, timeout=20)
+            if r.returncode == 0:
+                return True, f"supervisor started via task: {task}"
+        return start_supervisor_now()
+
+    # Linux/macOS installers already start/enable; direct-start is fallback only.
+    return start_supervisor_now()
+
+
+def install_startup_linux():
+    # Best-effort user service (only if systemd user is available).
+    systemctl = shutil.which("systemctl")
+    if not systemctl:
+        return False, "systemctl not found"
+    user_dir = Path.home() / ".config" / "systemd" / "user"
+    user_dir.mkdir(parents=True, exist_ok=True)
+    service_path = user_dir / "labora-support-agent.service"
+    python_exe, script = startup_command()
+    content = f"""[Unit]
+Description=Labora Support Agent Supervisor
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory={sc.SCRIPT_DIR}
+Environment=LABORA_ROOT={sc.SCRIPT_DIR}
+ExecStart={python_exe} {script}
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target
+"""
+    service_path.write_text(content, encoding="utf-8")
+    _run_hidden([systemctl, "--user", "daemon-reload"], capture_output=True, text=True, timeout=20)
+    r = _run_hidden([systemctl, "--user", "enable", "--now", "labora-support-agent.service"], capture_output=True, text=True, timeout=20)
+    if r.returncode != 0:
+        return False, (r.stderr or r.stdout or "systemctl enable failed").strip()
+    return True, f"systemd user service installed: {service_path}"
+
+
+def install_startup_macos():
+    launch_agents = Path.home() / "Library" / "LaunchAgents"
+    launch_agents.mkdir(parents=True, exist_ok=True)
+    plist = launch_agents / "com.labora.support-agent.plist"
+    python_exe, script = startup_command()
+    content = f"""<?xml version=\"1.0\" encoding=\"UTF-8\"?>
+<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">
+<plist version=\"1.0\"><dict>
+  <key>Label</key><string>com.labora.support-agent</string>
+  <key>ProgramArguments</key><array><string>{python_exe}</string><string>{script}</string></array>
+  <key>WorkingDirectory</key><string>{sc.SCRIPT_DIR}</string>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+</dict></plist>
+"""
+    plist.write_text(content, encoding="utf-8")
+    uid = os.getuid()
+    _run_hidden(["launchctl", "bootout", f"gui/{uid}", str(plist)], capture_output=True, text=True, timeout=20)
+    r = _run_hidden(["launchctl", "bootstrap", f"gui/{uid}", str(plist)], capture_output=True, text=True, timeout=20)
+    if r.returncode != 0:
+        return False, (r.stderr or r.stdout or "launchctl bootstrap failed").strip()
+    return True, f"launchd agent installed: {plist}"
+
+
+def ensure_startup_installed():
+    sysname = platform.system()
+    if sysname == "Windows":
+        return install_startup_windows()
+    if sysname == "Linux":
+        return install_startup_linux()
+    if sysname == "Darwin":
+        return install_startup_macos()
+    return False, f"unsupported platform: {sysname}"
+
+
+def remove_startup():
+    """Disable automatic startup (app startup/bootstrap will reinstall later)."""
+    sysname = platform.system()
+    notes = []
+    if sysname == "Windows":
+        try:
+            if _remove_windows_startup_shortcut():
+                notes.append("removed startup shortcut")
+        except Exception as e:
+            notes.append(f"shortcut removal failed: {e}")
+        q = _run_hidden(["schtasks", "/Query", "/TN", TASK_NAME_WINDOWS], capture_output=True, text=True, timeout=20)
+        if q.returncode == 0:
+            r = _run_hidden(["schtasks", "/Delete", "/TN", TASK_NAME_WINDOWS, "/F"], capture_output=True, text=True, timeout=20)
+            notes.append("removed scheduled task" if r.returncode == 0 else f"task removal failed: {(r.stderr or r.stdout or '').strip()}")
+    elif sysname == "Linux":
+        systemctl = shutil.which("systemctl")
+        service_path = Path.home() / ".config" / "systemd" / "user" / "labora-support-agent.service"
+        if systemctl:
+            _run_hidden([systemctl, "--user", "disable", "--now", "labora-support-agent.service"], capture_output=True, text=True, timeout=20)
+        try:
+            if service_path.exists():
+                service_path.unlink()
+                notes.append("removed systemd user service")
+        except Exception as e:
+            notes.append(f"service removal failed: {e}")
+    elif sysname == "Darwin":
+        plist = Path.home() / "Library" / "LaunchAgents" / "com.labora.support-agent.plist"
+        try:
+            uid = os.getuid()
+            _run_hidden(["launchctl", "bootout", f"gui/{uid}", str(plist)], capture_output=True, text=True, timeout=20)
+            if plist.exists():
+                plist.unlink()
+                notes.append("removed launchd agent")
+        except Exception as e:
+            notes.append(f"launchd removal failed: {e}")
+    else:
+        return False, f"unsupported platform: {sysname}"
+
+    msg = "; ".join(notes) if notes else "no startup entry found"
+    return True, msg
+
+
+def bootstrap_support_agent(reason="manual", logger=None, stop_supervisor=True):
+    """Install startup entry and start the supervisor/agent if enabled."""
+    secrets = sc.load_secrets()
+    cfg = secrets.get("support_mqtt") if isinstance(secrets, dict) else None
+    if not isinstance(cfg, dict) or not cfg.get("enabled"):
+        msg = "support_mqtt not enabled; skipping support agent bootstrap"
+        if logger:
+            logger.info(msg)
+        return False, msg
+
+    if not (sc.SCRIPT_DIR / AGENT_SCRIPT_NAME).exists():
+        msg = f"{AGENT_SCRIPT_NAME} not found in {sc.SCRIPT_DIR}"
+        if logger:
+            logger.warning(msg)
+        return False, msg
+
+    if logger:
+        logger.info(f"Bootstrapping support agent ({reason})")
+
+    if stop_supervisor:
+        stopped = stop_supervisor_processes()
+        if logger and stopped:
+            logger.info(f"Stopped {stopped} existing support supervisor process(es)")
+
+    stopped = stop_agent_processes()
+    if logger and stopped:
+        logger.info(f"Stopped {stopped} existing support agent process(es)")
+
+    _kill_stale_locks_if_safe()
+
+    ok_install, install_msg = ensure_startup_installed()
+    if logger:
+        (logger.info if ok_install else logger.warning)(f"Support agent startup install: {install_msg}")
+    if not ok_install:
+        ok_start, start_msg = start_supervisor_now()
+        if logger:
+            (logger.info if ok_start else logger.warning)(f"Support agent direct start fallback: {start_msg}")
+        return ok_start, f"startup install failed: {install_msg}; {start_msg}"
+
+    ok_start, start_msg = start_installed_agent()
+    if logger:
+        (logger.info if ok_start else logger.warning)(f"Support agent start: {start_msg}")
+    return ok_start, f"{install_msg}; {start_msg}"

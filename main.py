@@ -13,13 +13,13 @@ import logging
 import subprocess
 import sys
 import os
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 from UniAPI import UniAPI
 
-# ── Git setup ─────────────────────────────────────────────────────────────────
+# -- Git setup -----------------------------------------------------------------
 # The launcher sets LABORA_GIT to the bundled portable git exe on Windows.
 # On Linux/macOS it is not set, so we fall back to whatever 'git' is in PATH.
 _GIT_EXE = os.environ.get("LABORA_GIT", "git")
@@ -28,6 +28,16 @@ _GIT_EXE = os.environ.get("LABORA_GIT", "git")
 # ~/.gitconfig the launcher wrote. Pass safe.directory=* inline on every
 # git call so ownership checks never block us regardless of config files.
 _GIT_SAFE = ["-c", "safe.directory=*"]
+
+
+def _git_hidden_kwargs():
+    """Hide console windows for Git commands launched by the GUI app."""
+    try:
+        import support_common as _support_common
+        return _support_common.subprocess_no_window_kwargs()
+    except Exception:
+        return {}
+
 
 def _check_git_available() -> bool:
     """Return True if git is present and usable."""
@@ -40,10 +50,10 @@ def _check_git_available() -> bool:
 GIT_AVAILABLE = _check_git_available()
 if not GIT_AVAILABLE:
     logging.getLogger("scanner").warning(
-        "git not found — UPD_ update barcodes will be disabled"
+        "git not found - UPD_ update barcodes will be disabled"
     )
 
-# ── Connectivity debug patch ───────────────────────────────────────────────────
+# -- Connectivity debug patch ---------------------------------------------------
 # We wrap the two low-level transport methods so that when DEBUG_CONNECTIVITY is
 # True every API call fails exactly as it would during a real network outage.
 _real_do_post = UniAPI.do_post
@@ -51,20 +61,20 @@ _real_do_get  = UniAPI.do_get
 
 def _debug_do_post(self, url, data, timeout=10):
     if DEBUG_CONNECTIVITY:
-        log.debug(f"[DEBUG_CON] Blocked POST → {url}")
+        log.debug(f"[DEBUG_CON] Blocked POST -> {url}")
         return '{"http_code": 666, "detail": "simulated connectivity loss"}'
     return _real_do_post(self, url, data, timeout)
 
 def _debug_do_get(self, url, data, timeout=10):
     if DEBUG_CONNECTIVITY:
-        log.debug(f"[DEBUG_CON] Blocked GET  → {url}")
+        log.debug(f"[DEBUG_CON] Blocked GET  -> {url}")
         return '{"http_code": 666, "detail": "simulated connectivity loss"}'
     return _real_do_get(self, url, data, timeout)
 
 UniAPI.do_post = _debug_do_post
 UniAPI.do_get  = _debug_do_get
 
-# ── Files ─────────────────────────────────────────────────────────────────────
+# -- Files ---------------------------------------------------------------------
 # When launched via the LABORA launcher exe, LABORA_ROOT points to the install
 # directory so settings/data files are always found next to the exe.
 _labora_root = os.environ.get("LABORA_ROOT")
@@ -74,12 +84,13 @@ else:
     SCRIPT_DIR = Path(__file__).parent
 
 SETTINGS_FILE  = SCRIPT_DIR / "settings.json"   # app-owned runtime config (instance_id, users) - untracked
-SECRETS_FILE   = SCRIPT_DIR / "secrets.json"    # user-maintained site config (baseurl, sftp) - read-only
+SECRETS_FILE   = SCRIPT_DIR / "secrets.json"    # repo-managed shared config - updates overwrite local changes
 INSTANCE_FILE  = SCRIPT_DIR / ".instance_id"    # per-machine identity - never copy between machines
 DATA_FILE      = SCRIPT_DIR / "scanner_data.json"
+SCANNER_APP_STATUS_FILE = SCRIPT_DIR / "scanner_app_status.json"  # local runtime status for support agent
 RETRY_INTERVAL = 30    # seconds
-SYNC_INTERVAL_DEFAULT = 300  # seconds — default SFTP sync cadence (5 min)
-SYNC_INTERVAL_MIN     = 60   # seconds — floor to protect the SFTP server
+SYNC_INTERVAL_DEFAULT = 300  # seconds - default SFTP sync cadence (5 min)
+SYNC_INTERVAL_MIN     = 60   # seconds - floor to protect the SFTP server
 _sync_lock = threading.Lock()  # one SFTP sync at a time across all callers
 
 
@@ -95,24 +106,24 @@ def get_sync_interval(settings=None) -> int:
     try:
         seconds = int(raw)
     except (TypeError, ValueError):
-        log.warning(f"Invalid sync_interval_seconds={raw!r} — using {SYNC_INTERVAL_DEFAULT}s")
+        log.warning(f"Invalid sync_interval_seconds={raw!r} - using {SYNC_INTERVAL_DEFAULT}s")
         return SYNC_INTERVAL_DEFAULT
     if seconds < SYNC_INTERVAL_MIN:
-        log.warning(f"sync_interval_seconds={seconds} below minimum — using {SYNC_INTERVAL_MIN}s")
+        log.warning(f"sync_interval_seconds={seconds} below minimum - using {SYNC_INTERVAL_MIN}s")
         return SYNC_INTERVAL_MIN
     return seconds
 
-# ── Debug flags ───────────────────────────────────────────────────────────────
+# -- Debug flags ---------------------------------------------------------------
 DEBUG_CONNECTIVITY = False   # toggled by scanning DEBUG_CON
 
-# ── Logging ───────────────────────────────────────────────────────────────────
+# -- Logging -------------------------------------------------------------------
 logging.basicConfig(
     level=logging.DEBUG,
     format="%(asctime)s  %(levelname)-8s  %(message)s",
     datefmt="%H:%M:%S",
 )
 log = logging.getLogger("scanner")
-# Keep a persistent log next to the data files — console output is lost when
+# Keep a persistent log next to the data files - console output is lost when
 # the app runs from the launcher, which makes scan disputes impossible to trace.
 try:
     _file_handler = RotatingFileHandler(
@@ -124,7 +135,7 @@ try:
 except Exception as _log_err:
     log.warning(f"Could not open scanner.log: {_log_err}")
 
-# ── LABORA Theme ──────────────────────────────────────────────────────────────
+# -- LABORA Theme --------------------------------------------------------------
 RED         = "#C0181A"
 RED_DARK    = "#9e1315"
 RED_LIGHT   = "#fdeaea"
@@ -152,7 +163,7 @@ ACCENT      = RED
 ACCENT_DIM  = RED_DARK
 ACCENT_BG   = RED_LIGHT
 
-# Cross-platform fonts — Segoe UI is Windows only
+# Cross-platform fonts - Segoe UI is Windows only
 _SYS = platform.system()
 if _SYS == "Darwin":
     _UI_FONT   = "SF Pro Text"
@@ -171,13 +182,13 @@ FONT_LARGE  = (_UI_FONT, 15, "bold")
 FONT_SM     = (_UI_FONT, 9)
 FONT_XS     = (_UI_FONT, 8)
 
-# ── Barcode patterns ──────────────────────────────────────────────────────────
+# -- Barcode patterns ----------------------------------------------------------
 # Batch/update/select regexes are declared on ScannerApp (see _submit_scan).
 NUMERIC_RE   = re.compile(r"^\d+$")
 DEBUG_CON_RE = re.compile(r"^DEBUG_CON$",        re.IGNORECASE)
 RUN_DAILY_RE = re.compile(r"^RUN_DAILY$",        re.IGNORECASE)
 
-# ── Shoe-by-shoe scanning constants ───────────────────────────────────────────
+# -- Shoe-by-shoe scanning constants -------------------------------------------
 SBSS_SETGROUP_ID  = "23"
 SBSS_BARCODE_PROP = "SuborderClientBarcodeshoeByShoe"
 SBSS_COUNT_PROP   = "SuborderCompletedShoeCount"
@@ -189,7 +200,7 @@ FINISHING_PHASE        = "97"    # UnitProductionPhase value meaning Finishing
 BATCH_COMPLETE_PHASE   = "307"   # UnitProductionPhase value meaning Batch Complete
 
 
-# ── Secrets (user-owned, read-only) ───────────────────────────────────────────
+# -- Secrets (user-owned, read-only) -------------------------------------------
 _WRITE_LOCK = threading.Lock()   # serialises atomic JSON writes across threads
 
 def _atomic_write(path, text, encoding="utf-8"):
@@ -206,7 +217,7 @@ def _atomic_write_json(path, data):
     _atomic_write(path, json.dumps(data, indent=2), encoding="utf-8")
 
 def load_secrets():
-    """Read secrets.json (user-maintained site config: baseurl, sftp)."""
+    """Read the repo-managed secrets.json (baseurl, sftp, support config)."""
     try:
         if SECRETS_FILE.exists():
             d = json.loads(SECRETS_FILE.read_text(encoding="utf-8"))
@@ -260,11 +271,11 @@ def get_or_create_instance_id():
     return instance_id
 
 
-# ── Settings ──────────────────────────────────────────────────────────────────
+# -- Settings ------------------------------------------------------------------
 def load_settings():
     """
     Build the merged runtime settings dict:
-      - secrets.json  (user-maintained, read-only): baseurl, sftp
+      - secrets.json  (repo-managed, read-only to the app): baseurl, sftp
       - settings.json (app-owned, read/write):      instance_id, users
     """
     log.debug(f"Loading settings from: {SETTINGS_FILE}")
@@ -313,12 +324,12 @@ def load_settings():
     return s, None
 
 
-# ── Runtime data ──────────────────────────────────────────────────────────────
+# -- Runtime data --------------------------------------------------------------
 def load_data():
     if DATA_FILE.exists():
         try:
             d = json.loads(DATA_FILE.read_text())
-            log.debug(f"Loaded scanner_data.json — {len(d.get('scans', []))} scans, {len(d.get('updates', []))} updates on record")
+            log.debug(f"Loaded scanner_data.json - {len(d.get('scans', []))} scans, {len(d.get('updates', []))} updates on record")
             return d
         except Exception as e:
             log.warning(f"Could not parse scanner_data.json, starting fresh: {e}")
@@ -333,8 +344,8 @@ def save_data(data):
 def save_settings(settings):
     """Persist only the app-owned keys to settings.json.
 
-    baseurl/sftp live in user-maintained secrets.json and must never be
-    written back into settings.json.
+    baseurl/sftp live in repo-managed secrets.json and must never be written
+    back into settings.json.
     """
     payload = {
         "instance_id": settings.get("instance_id"),
@@ -346,8 +357,41 @@ def save_settings(settings):
     log.debug("settings.json saved")
 
 
+def _utc_now_iso():
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
-# ── SFTP helpers ──────────────────────────────────────────────────────────────
+
+def _write_scanner_app_status(running, session=None, settings=None, reason=None):
+    """Write local scanner UI status for the support agent (no secrets)."""
+    sess = session if isinstance(session, dict) else {}
+    payload = {
+        "running": bool(running),
+        "instance_id": (settings or {}).get("instance_id"),
+        "pid": os.getpid(),
+        "app": "LaboraScanner",
+        "app_version": git_current_hash() or "unknown",
+        "scanner_session_user": sess.get("user_name"),
+        "scanner_session_station": sess.get("station"),
+        "scanner_session_status_label": sess.get("status_label") or sess.get("status"),
+        "ts": _utc_now_iso(),
+    }
+    if reason:
+        payload["reason"] = reason
+    try:
+        _atomic_write_json(SCANNER_APP_STATUS_FILE, payload)
+    except Exception as e:
+        log.debug(f"Could not write scanner_app_status.json: {e}")
+
+
+def _clear_scanner_app_status(reason="shutdown", settings=None):
+    try:
+        _write_scanner_app_status(False, session=None, settings=settings, reason=reason)
+    except Exception:
+        pass
+
+
+
+# -- SFTP helpers --------------------------------------------------------------
 BACKUP_DIR = SCRIPT_DIR / "backups"
 
 DAILY_CSV_COLUMNS = [
@@ -382,7 +426,7 @@ def _sftp_makedirs(sftp, remote_dir):
             except Exception as e:
                 log.debug(f"SFTP mkdir({cur}) skipped: {e}")
         except Exception:
-            log.debug(f"SFTP stat({cur}) failed — assuming exists")
+            log.debug(f"SFTP stat({cur}) failed - assuming exists")
 
 
 def _scan_date(scan):
@@ -435,7 +479,7 @@ def sftp_list_daily_files(settings):
                 if not name.endswith("_scans.csv"):
                     continue
                 # filename: YYYYMMDD_<instance_id>_scans.csv
-                date_str = name[:8] if name[:8].isdigit() else "?"
+                date_str = name[:8] if name[:8].isdigit() else "*"
                 files.append({
                     "name":        name,
                     "remote_path": remote_daily + "/" + name,
@@ -489,7 +533,7 @@ def run_hourly_sync(data, settings, wait=False):
     other sync finishes so manual sign-out backups are never lost.
     """
     if not _sync_lock.acquire(blocking=wait):
-        log.info("run_hourly_sync — another sync is in progress, skipping")
+        log.info("run_hourly_sync - another sync is in progress, skipping")
         return None
     try:
         return _run_hourly_sync_locked(data, settings)
@@ -500,7 +544,7 @@ def run_hourly_sync(data, settings, wait=False):
 def _run_hourly_sync_locked(data, settings):
     sftp_cfg = settings.get("sftp")
     if not sftp_cfg or not sftp_cfg.get("host"):
-        log.debug("run_hourly_sync — no SFTP config, skipping")
+        log.debug("run_hourly_sync - no SFTP config, skipping")
         return False
 
     instance_id    = settings.get("instance_id", "unknown")
@@ -511,7 +555,7 @@ def _run_hourly_sync_locked(data, settings):
     try:
         transport, sftp = _sftp_connect(sftp_cfg)
     except Exception as e:
-        log.error(f"run_hourly_sync — SFTP connect failed: {e}")
+        log.error(f"run_hourly_sync - SFTP connect failed: {e}")
         return False
 
     try:
@@ -519,22 +563,22 @@ def _run_hourly_sync_locked(data, settings):
         _sftp_makedirs(sftp, remote_daily)
         _sftp_makedirs(sftp, remote_backups)
 
-        # ── Daily CSVs ────────────────────────────────────────────────────────
+        # -- Daily CSVs --------------------------------------------------------
         scans = data.get("scans", [])
         dates = sorted({_scan_date(s) for s in scans})
         if not dates:
-            log.info("run_hourly_sync — no scans to export")
+            log.info("run_hourly_sync - no scans to export")
         for date_str in dates:
             csv_text, count = build_daily_csv(scans, date_str)
             remote_path = f"{remote_daily}/{date_str}_{instance_id}_scans.csv"
             try:
                 sftp.putfo(io.BytesIO(csv_text.encode("utf-8")), remote_path)
-                log.info(f"Daily CSV → {date_str}_{instance_id}_scans.csv  ({count} rows)")
+                log.info(f"Daily CSV -> {date_str}_{instance_id}_scans.csv  ({count} rows)")
             except Exception as e:
                 log.error(f"Daily CSV upload failed ({date_str}): {e}")
                 ok = False
 
-        # ── Backup sync ───────────────────────────────────────────────────────
+        # -- Backup sync -------------------------------------------------------
         BACKUP_DIR.mkdir(parents=True, exist_ok=True)
         try:
             on_server = set(sftp.listdir(remote_backups))
@@ -548,15 +592,15 @@ def _run_hourly_sync_locked(data, settings):
             if f.name not in on_server:
                 try:
                     sftp.putfo(io.BytesIO(f.read_bytes()), f"{remote_backups}/{f.name}")
-                    log.info(f"Backup synced — {f.name}")
+                    log.info(f"Backup synced - {f.name}")
                     uploaded += 1
                 except Exception as e:
                     log.error(f"Backup sync failed ({f.name}): {e}")
                     ok = False
             else:
-                log.debug(f"Backup already on server — {f.name}")
+                log.debug(f"Backup already on server - {f.name}")
 
-        log.info(f"run_hourly_sync done — {len(dates)} daily, {uploaded} backups uploaded")
+        log.info(f"run_hourly_sync done - {len(dates)} daily, {uploaded} backups uploaded")
         return ok
 
     finally:
@@ -578,7 +622,7 @@ def export_session_snapshot(data, settings, progress_cb=None):
     filename  = f"{stamp}_{user_name}.csv"
 
     if progress_cb:
-        progress_cb("Building session snapshot…")
+        progress_cb("Building session snapshot...")
 
     buf = io.StringIO()
     writer = csv.DictWriter(buf, fieldnames=DAILY_CSV_COLUMNS,
@@ -592,7 +636,7 @@ def export_session_snapshot(data, settings, progress_cb=None):
     csv_text = buf.getvalue()
 
     count = len(data.get("scans", []))
-    log.info(f"Session snapshot — {count} scan(s) → {filename}")
+    log.info(f"Session snapshot - {count} scan(s) -> {filename}")
 
     try:
         BACKUP_DIR.mkdir(parents=True, exist_ok=True)
@@ -604,16 +648,16 @@ def export_session_snapshot(data, settings, progress_cb=None):
     sftp_cfg = settings.get("sftp")
     if sftp_cfg and sftp_cfg.get("host"):
         if progress_cb:
-            progress_cb("Syncing to SFTP…")
+            progress_cb("Syncing to SFTP...")
         try:
             run_hourly_sync(data, settings, wait=True)
         except Exception as e:
             log.error(f"SFTP sync during sign-out failed: {e}")
     else:
-        log.info("No SFTP config — skipping upload")
+        log.info("No SFTP config - skipping upload")
 
 
-# ── User list ─────────────────────────────────────────────────────────────────
+# -- User list -----------------------------------------------------------------
 USERS_ENTITY_ID    = "3"
 USERS_SET_NAME     = "Factory Line User - Org"
 USERS_SETGROUP     = "Factory Line User"
@@ -626,7 +670,7 @@ def fetch_users_from_api(api, settings):
     Each remote user has: id, name, forcelogin (used as the login token).
     Returns True on success, False on failure (callers keep the cached list).
     """
-    log.info("Fetching user list from API …")
+    log.info("Fetching user list from API ...")
     try:
         result = api.get_related_entity_data(
             USERS_ENTITY_ID,
@@ -640,7 +684,7 @@ def fetch_users_from_api(api, settings):
         return False
 
     if not result:
-        log.warning("fetch_users_from_api — API returned empty/false result, keeping cached list")
+        log.warning("fetch_users_from_api - API returned empty/false result, keeping cached list")
         return False
 
     # The API returns a dict keyed by entity-id; values are property dicts.
@@ -663,19 +707,19 @@ def fetch_users_from_api(api, settings):
         users.append({"id": uid, "name": name, "token": token, "allowShoeByShoeScanning": allow_sbss, "allowBoxScanning": allow_box})
 
     if not users:
-        log.warning("fetch_users_from_api — no valid users parsed from API response")
+        log.warning("fetch_users_from_api - no valid users parsed from API response")
         return False
 
     settings["users"] = users
     try:
         save_settings(settings)
-        log.info(f"settings.json updated — {len(users)} user(s): {[u['name'] for u in users]}")
+        log.info(f"settings.json updated - {len(users)} user(s): {[u['name'] for u in users]}")
     except Exception as e:
         log.error(f"Could not write settings.json: {e}")
     return True
 
 
-# ── Git helpers ───────────────────────────────────────────────────────────────
+# -- Git helpers ---------------------------------------------------------------
 def git_current_hash(short=True):
     """Return current HEAD commit hash, or None if git is unavailable."""
     if not GIT_AVAILABLE:
@@ -730,6 +774,41 @@ def git_remote_hash():
     return None
 
 
+def git_make_secrets_repo_managed():
+    """Clear index flags so Git may overwrite the tracked secrets.json file.
+
+    Older installs marked secrets.json as skip-worktree to preserve local
+    credentials. secrets.json is now intentionally repo-managed, so every
+    install must clear that flag before an update can replace the file.
+    """
+    if not GIT_AVAILABLE:
+        return False, "git is not available on this machine"
+    try:
+        hidden = _git_hidden_kwargs()
+
+        tracked = subprocess.run(
+            [_GIT_EXE] + _GIT_SAFE + ["ls-files", "--error-unmatch", "--", "secrets.json"],
+            cwd=SCRIPT_DIR, capture_output=True, text=True, timeout=10, **hidden
+        )
+        if tracked.returncode != 0:
+            return True, "secrets.json is not tracked in this checkout"
+
+        for flag in ("--no-skip-worktree", "--no-assume-unchanged"):
+            result = subprocess.run(
+                [_GIT_EXE] + _GIT_SAFE + ["update-index", flag, "--", "secrets.json"],
+                cwd=SCRIPT_DIR, capture_output=True, text=True, timeout=10, **hidden
+            )
+            if result.returncode != 0:
+                detail = (result.stderr or result.stdout or "unknown git error").strip()
+                return False, f"could not clear {flag} for secrets.json: {detail}"
+
+        return True, "secrets.json is repo-managed"
+    except subprocess.TimeoutExpired:
+        return False, "git index update timed out"
+    except Exception as e:
+        return False, str(e)
+
+
 def git_checkout_and_pull(commit_hash):
     """
     Fetch from origin and checkout the specified commit hash.
@@ -738,33 +817,59 @@ def git_checkout_and_pull(commit_hash):
     if not GIT_AVAILABLE:
         return False, "git is not available on this machine"
     try:
+        managed_ok, managed_msg = git_make_secrets_repo_managed()
+        if not managed_ok:
+            return False, f"secrets.json could not be made repo-managed: {managed_msg}"
+
+        hidden = _git_hidden_kwargs()
         log.info(f"git fetch origin")
         fetch = subprocess.run(
             [_GIT_EXE] + _GIT_SAFE + ["fetch", "origin"],
-            cwd=SCRIPT_DIR, capture_output=True, text=True, timeout=30
+            cwd=SCRIPT_DIR, capture_output=True, text=True, timeout=30, **hidden
         )
         log.debug(f"fetch stdout: {fetch.stdout}  stderr: {fetch.stderr}")
         if fetch.returncode != 0:
             return False, f"git fetch failed: {fetch.stderr.strip()}"
 
-        # Local/runtime files are excluded from checkout — they belong to the
+        # secrets.json is distributed by the update. Validate the target blob
+        # before checkout so a missing/invalid file cannot break every device.
+        target_secrets = subprocess.run(
+            [_GIT_EXE] + _GIT_SAFE + ["show", f"{commit_hash}:secrets.json"],
+            cwd=SCRIPT_DIR, capture_output=True, timeout=10, **hidden
+        )
+        if target_secrets.returncode != 0:
+            return False, f"target commit {commit_hash} does not contain secrets.json"
+        try:
+            parsed_secrets = json.loads(target_secrets.stdout.decode("utf-8-sig"))
+        except Exception as e:
+            return False, f"target commit {commit_hash} has invalid secrets.json: {e}"
+        if not isinstance(parsed_secrets, dict):
+            return False, f"target commit {commit_hash} secrets.json must contain a JSON object"
+
+        # Local/runtime files are excluded from checkout - they belong to the
         # site, not the repo, and must never be overwritten by an update.
-        # settings.json and secrets.json are both untracked runtime config;
-        # older commits may still have settings.json in their tree, so the
-        # skip-worktree flag keeps a rollback from clobbering the local config.
-        runtime_files = ["scanner_data.json", "settings.json", "secrets.json",
-                         ".instance_id", "launcher.log", ".deps_installed"]
+        # settings.json may still exist in older commit trees, so skip-worktree
+        # keeps a rollback from clobbering the local app-owned config.
+        #
+        # secrets.json is intentionally NOT protected: it is repo-managed and
+        # `git checkout -f` must overwrite it on every device.
+        runtime_files = [
+            "scanner_data.json", "settings.json",
+            ".instance_id", "launcher.log", ".deps_installed",
+            "support_agent.log", "support_agent_status.json", "scanner_app_status.json",
+            "support_tray.log", ".support_agent.lock", ".support_tray.lock",
+        ]
         for f in runtime_files:
             skip = subprocess.run(
                 [_GIT_EXE] + _GIT_SAFE + ["update-index", "--skip-worktree", f],
-                cwd=SCRIPT_DIR, capture_output=True, text=True, timeout=10
+                cwd=SCRIPT_DIR, capture_output=True, text=True, timeout=10, **hidden
             )
             log.debug(f"skip-worktree {f}: {skip.returncode}")
 
         log.info(f"git checkout {commit_hash}")
         checkout = subprocess.run(
             [_GIT_EXE] + _GIT_SAFE + ["checkout", "-f", commit_hash],
-            cwd=SCRIPT_DIR, capture_output=True, text=True, timeout=15
+            cwd=SCRIPT_DIR, capture_output=True, text=True, timeout=15, **hidden
         )
         log.debug(f"checkout stdout: {checkout.stdout}  stderr: {checkout.stderr}")
         if checkout.returncode != 0:
@@ -778,8 +883,8 @@ def git_checkout_and_pull(commit_hash):
 
 
 def restart_app():
-    """Restart the application — works on Windows, Linux, and macOS."""
-    log.info("Restarting app…")
+    """Restart the application - works on Windows, Linux, and macOS."""
+    log.info("Restarting app...")
     # os.execv is not reliable on Windows; use subprocess + exit instead.
     if platform.system() == "Windows":
         subprocess.Popen([sys.executable] + sys.argv)
@@ -788,15 +893,30 @@ def restart_app():
         os.execv(sys.executable, [sys.executable] + sys.argv)
 
 
+def _bootstrap_support_agent_async(reason="startup"):
+    """Install/start the support agent in the background (no UI blocking)."""
+    def run():
+        try:
+            import support_bootstrap
+            ok, msg = support_bootstrap.bootstrap_support_agent(reason=reason, logger=log)
+            if ok:
+                log.info(f"Support agent bootstrap OK ({reason}): {msg}")
+            else:
+                log.info(f"Support agent bootstrap skipped/failed ({reason}): {msg}")
+        except Exception as e:
+            log.warning(f"Support agent bootstrap error ({reason}): {e}")
+    threading.Thread(target=run, daemon=True, name="support-agent-bootstrap").start()
 
-# ── App ───────────────────────────────────────────────────────────────────────
+
+
+# -- App -----------------------------------------------------------------------
 class ScannerApp(tk.Tk):
     def __init__(self):
         super().__init__()
         # Locks must exist before any startup helper touches shared state.
         self._data_lock = threading.RLock()     # protects scanner_data.json mutations
         self._sbss_lock = threading.RLock()     # protects the SBSS state below
-        self.title("LABORA — Barcode Scanner")
+        self.title("LABORA - Barcode Scanner")
         self.configure(bg=BG)
         self.resizable(True, True)
         self.minsize(700, 520)
@@ -839,11 +959,28 @@ class ScannerApp(tk.Tk):
         self._start_retry_loop()
         self._start_connectivity_poll()
         self._start_sbss_worker()
+        self._start_app_status_heartbeat()
         self.bind_all("<Key>", self._global_import_intercept)
 
-    # ── Boot ──────────────────────────────────────────────────────────────────
+    # -- Boot ------------------------------------------------------------------
+    def _start_app_status_heartbeat(self):
+        def beat():
+            if not self.running:
+                return
+            _write_scanner_app_status(True, session=self.data.get("session"), settings=self.settings)
+            self.after(30000, beat)
+        self.after(500, beat)
+
     def _boot(self):
         log.info("App booting")
+        # Older installs protected secrets.json with skip-worktree. Clear that
+        # local index flag so normal Git operations and UPD_ updates treat the
+        # committed file as authoritative.
+        managed_ok, managed_msg = git_make_secrets_repo_managed()
+        if managed_ok:
+            log.info(managed_msg)
+        else:
+            log.warning(f"Could not make secrets.json repo-managed: {managed_msg}")
         current = git_current_hash()
         if current:
             log.info(f"Running at commit: {current}")
@@ -853,14 +990,16 @@ class ScannerApp(tk.Tk):
             return
         self.settings = settings
         sess = self.data.get("session")
+        # Self-heal/start support agent on normal startup (after updates/restarts too).
+        _bootstrap_support_agent_async("startup")
         if sess and sess.get("token"):
             log.info(f"Found stored session for '{sess.get('user_name')}', attempting restore")
             self._try_restore_session(sess)
         else:
-            log.info("No stored session — showing login")
+            log.info("No stored session - showing login")
             self._show_login()
 
-    # ── Styling ───────────────────────────────────────────────────────────────
+    # -- Styling ---------------------------------------------------------------
     def _style(self):
         s = ttk.Style(self)
         s.theme_use("clam")
@@ -921,7 +1060,7 @@ class ScannerApp(tk.Tk):
             bordercolor=BORDER, arrowcolor=GRAY_400,
             relief="flat")
 
-    # ── Settings error ────────────────────────────────────────────────────────
+    # -- Settings error --------------------------------------------------------
     def _show_settings_error(self, msg):
         self._clear()
         self.geometry("480x230")
@@ -935,9 +1074,10 @@ class ScannerApp(tk.Tk):
         tk.Label(f, text=f"Expected: {SETTINGS_FILE}\nsecrets:  {SECRETS_FILE}",
                  font=FONT_XS, bg=WHITE, fg=TEXT_MUTED, justify="left").pack(anchor="w")
 
-    # ── Login view ────────────────────────────────────────────────────────────
+    # -- Login view ------------------------------------------------------------
     def _show_login(self):
         self._clear()
+        _write_scanner_app_status(True, session=self.data.get("session"), settings=self.settings)
         self.geometry("420x300")
         log.debug("Rendering login screen")
 
@@ -953,7 +1093,7 @@ class ScannerApp(tk.Tk):
         logo_row.pack(anchor="w", pady=(0, 20))
         tk.Label(logo_row, text="LABORA", font=(_UI_FONT, 16, "bold"),
                  bg=WHITE, fg=ACCENT).pack(side="left")
-        tk.Label(logo_row, text=" · Barcode Scanner", font=(_UI_FONT, 13),
+        tk.Label(logo_row, text=" - Barcode Scanner", font=(_UI_FONT, 13),
                  bg=WHITE, fg=GRAY_400).pack(side="left", pady=(2, 0))
 
         tk.Label(card, text="Select user", font=FONT_SM,
@@ -964,7 +1104,7 @@ class ScannerApp(tk.Tk):
                                          values=[], state="disabled", width=32)
         self._login_combo.pack(fill="x", pady=(4, 18))
 
-        self._login_err = tk.Label(card, text="Loading users…", font=FONT_SM,
+        self._login_err = tk.Label(card, text="Loading users...", font=FONT_SM,
                                    bg=WHITE, fg=TEXT_DIM)
         self._login_err.pack(anchor="w", pady=(0, 8))
 
@@ -1028,7 +1168,7 @@ class ScannerApp(tk.Tk):
                     return "break"
                 if raw.upper().startswith("USR_"):
                     user_id = raw[4:]
-                    self._login_err.config(text="Refreshing users…", fg=TEXT_DIM)
+                    self._login_err.config(text="Refreshing users...", fg=TEXT_DIM)
                     threading.Thread(target=self._login_by_badge, args=(user_id,), daemon=True).start()
                     return "break"
                 if self._user_var.get():
@@ -1079,16 +1219,16 @@ class ScannerApp(tk.Tk):
             return
 
         log.info(f"Login attempt for user '{name}'")
-        self._login_err.config(text="Signing in…", fg=TEXT_DIM)
+        self._login_err.config(text="Signing in...", fg=TEXT_DIM)
         self.update()
 
         def attempt():
             try:
                 api = UniAPI(self.settings["baseurl"], token=user["token"])
-                log.debug(f"Calling flogin for '{name}' — baseurl={self.settings['baseurl']}")
+                log.debug(f"Calling flogin for '{name}' - baseurl={self.settings['baseurl']}")
                 detail = api.flogin(user["token"])
                 if detail:
-                    log.info(f"flogin succeeded — entityID={api.entityID}  token={api.token[:12]}…")
+                    log.info(f"flogin succeeded - entityID={api.entityID}  token={api.token[:12]}...")
                     self.api = api
                     fetch_users_from_api(api, self.settings)
                     props = api.get_entity_property(api.entityID, [
@@ -1122,33 +1262,34 @@ class ScannerApp(tk.Tk):
             "status_label": self.user_status_label,
         }
         save_data(self.data)
+        _write_scanner_app_status(True, session=self.data.get("session"), settings=self.settings)
         log.info(f"Session saved for '{user_name}' (status='{status}'  label='{self.user_status_label}')")
         self._show_main()
         self._start_sync_loop()
         # Kick any pending scans from a previous session immediately
         threading.Thread(target=self._flush_pending_scans, daemon=True).start()
 
-    # ── Session restore ───────────────────────────────────────────────────────
+    # -- Session restore -------------------------------------------------------
     def _try_restore_session(self, sess):
         self._clear()
         self.geometry("400x160")
         f = tk.Frame(self, bg=BG)
         f.pack(expand=True)
         tk.Frame(self, bg=ACCENT, height=4).place(x=0, y=0, relwidth=1)
-        tk.Label(f, text=f"Signing in as {sess.get('user_name', 'user')}…",
+        tk.Label(f, text=f"Signing in as {sess.get('user_name', 'user')}...",
                  font=FONT, bg=BG, fg=TEXT_DIM).pack(pady=(24, 0))
 
         def attempt():
             user_name = sess.get("user_name", "")
             user = next((u for u in self.settings["users"] if u["name"] == user_name), None)
             token = user["token"] if user else sess.get("token", "")
-            log.info(f"Restoring session for '{user_name}' — using token from settings.json")
+            log.info(f"Restoring session for '{user_name}' - using token from settings.json")
 
             try:
                 api = UniAPI(self.settings["baseurl"], token=token)
                 detail = api.flogin(token)
                 if detail:
-                    log.info(f"Session restored — entityID={api.entityID}")
+                    log.info(f"Session restored - entityID={api.entityID}")
                     self.api = api
                     fetch_users_from_api(api, self.settings)
                     props = api.get_entity_property(api.entityID, [
@@ -1175,7 +1316,7 @@ class ScannerApp(tk.Tk):
                                          daemon=True).start()
                     self.after(0, finish_restore)
                 else:
-                    log.warning("Session restore failed — returning to login")
+                    log.warning("Session restore failed - returning to login")
                     self.data["session"] = None
                     save_data(self.data)
                     self.after(0, self._show_login)
@@ -1185,23 +1326,24 @@ class ScannerApp(tk.Tk):
 
         threading.Thread(target=attempt, daemon=True).start()
 
-    # ── Main view ─────────────────────────────────────────────────────────────
+    # -- Main view -------------------------------------------------------------
     def _show_main(self):
         self._clear()
+        _write_scanner_app_status(True, session=self.data.get("session"), settings=self.settings)
         self.geometry("820x620")
         self.unbind("<Return>")
         log.debug("Rendering main scanner screen")
 
         sess           = self.data.get("session") or {}
         user_name      = sess.get("user_name", "User")
-        status_display = self.user_status_label or self.user_status or "—"
+        status_display = self.user_status_label or self.user_status or "-"
 
-        # ── Top red bar ───────────────────────────────────────────────────────
+        # -- Top red bar -------------------------------------------------------
         topbar = tk.Frame(self, bg=ACCENT, padx=16, pady=0)
         topbar.pack(fill="x")
         tk.Label(topbar, text="LABORA", font=(_UI_FONT, 11, "bold"),
                  bg=ACCENT, fg=WHITE).pack(side="left", pady=8)
-        tk.Label(topbar, text=" · Barcode Scanner", font=(_UI_FONT, 10),
+        tk.Label(topbar, text=" - Barcode Scanner", font=(_UI_FONT, 10),
                  bg=ACCENT, fg="#f0a0a0").pack(side="left", pady=8)
 
         # Show current commit hash in topbar
@@ -1219,7 +1361,7 @@ class ScannerApp(tk.Tk):
         right_top = tk.Frame(topbar, bg=ACCENT)
         right_top.pack(side="right")
 
-        # Connectivity pill — updated by the background poll loop.
+        # Connectivity pill - updated by the background poll loop.
         # _net_pill_frame holds a coloured bg; _net_icon is the label inside it.
         net_text, pill_bg, pill_fg = self._net_icon_state()
         self._net_pill = tk.Frame(right_top, bg=pill_bg, padx=8, pady=2)
@@ -1236,7 +1378,7 @@ class ScannerApp(tk.Tk):
         ttk.Button(right_top, text="Sign out", style="Ghost.TButton",
                    command=self._sign_out).pack(side="left", pady=4)
 
-        # ── Status pill bar ───────────────────────────────────────────────────
+        # -- Status pill bar ---------------------------------------------------
         status_bar = tk.Frame(self, bg=ACCENT_BG, padx=16, pady=8)
         status_bar.pack(fill="x")
         status_bar.configure(highlightbackground=BORDER, highlightthickness=1)
@@ -1249,7 +1391,7 @@ class ScannerApp(tk.Tk):
                                      font=FONT_SM, bg=ACCENT_BG, fg=WARNING)
         self._pending_lbl.pack(side="right")
 
-        # ── Scan input ────────────────────────────────────────────────────────
+        # -- Scan input --------------------------------------------------------
         scan_frame = tk.Frame(self, bg=BG, padx=20, pady=16)
         scan_frame.pack(fill="x")
         tk.Label(scan_frame, text="Scan barcode", font=FONT_BOLD,
@@ -1270,16 +1412,16 @@ class ScannerApp(tk.Tk):
             self.bind(sequence, lambda e: self._submit_scan())
         self.bind_all("<Key>", self._global_keypress)
 
-        # ── Divider ───────────────────────────────────────────────────────────
+        # -- Divider -----------------------------------------------------------
         ttk.Separator(self, orient="horizontal").pack(fill="x", padx=20)
 
-        # ── Log header ────────────────────────────────────────────────────────
+        # -- Log header --------------------------------------------------------
         log_bar = tk.Frame(self, bg=BG, padx=20, pady=10)
         log_bar.pack(fill="x")
         tk.Label(log_bar, text="Scan log", font=FONT_BOLD,
                  bg=BG, fg=TEXT).pack(side="left")
 
-        # ── Log table ─────────────────────────────────────────────────────────
+        # -- Log table ---------------------------------------------------------
         cols      = ("time", "batch_id", "shoe", "size", "qty", "result")
         container = tk.Frame(self, bg=BG, padx=20)
         container.pack(fill="both", expand=True, pady=(0, 20))
@@ -1318,15 +1460,15 @@ class ScannerApp(tk.Tk):
         if self._clear_mode:
             self._show_clear_banner()
 
-    # ── Log helpers ───────────────────────────────────────────────────────────
+    # -- Log helpers -----------------------------------------------------------
     RESULT_ICONS = {
-        "ok":      "✓",
-        "pending": "⟳",
-        "fail":    "✗",
+        "ok":      "OK",
+        "pending": "???",
+        "fail":    "??-",
     }
 
     def _row_values(self, scan):
-        icon = self.RESULT_ICONS.get(scan.get("result", "pending"), "⟳")
+        icon = self.RESULT_ICONS.get(scan.get("result", "pending"), "???")
         return (
             scan["time"],
             scan.get("batch_id", scan.get("id", "")),
@@ -1338,7 +1480,7 @@ class ScannerApp(tk.Tk):
 
     def _load_log(self):
         pending_count = sum(1 for s in self.data.get("scans", []) if s.get("result") == "pending")
-        log.debug(f"Loading scan log — {len(self.data.get('scans', []))} total, {pending_count} pending")
+        log.debug(f"Loading scan log - {len(self.data.get('scans', []))} total, {pending_count} pending")
         for scan in reversed(self.data.get("scans", [])):
             self._insert_row(scan, prepend=False)
         # Also show update events in the log
@@ -1362,10 +1504,10 @@ class ScannerApp(tk.Tk):
         if self._tree.exists(upd["id"]):
             return
         pos = 0 if prepend else "end"
-        icon = "✓" if upd.get("result") == "ok" else "✗"
+        icon = "OK" if upd.get("result") == "ok" else "??-"
         try:
             self._tree.insert("", pos, iid=upd["id"],
-                              values=(upd["time"], upd["barcode"], "— App update —",
+                              values=(upd["time"], upd["barcode"], "- App update -",
                                       upd.get("commit", ""), "", icon),
                               tags=("update",))
         except Exception:
@@ -1381,9 +1523,9 @@ class ScannerApp(tk.Tk):
     def _refresh_pending_label(self):
         with self._data_lock:
             n = sum(1 for s in self.data.get("scans", []) if s.get("result") == "pending")
-        self._pending_lbl.config(text=f"⟳ {n} pending retry" if n else "")
+        self._pending_lbl.config(text=f"??? {n} pending retry" if n else "")
 
-    # ── Global key capture ────────────────────────────────────────────────────
+    # -- Global key capture ----------------------------------------------------
     def _global_keypress(self, event):
         if event.widget is self._scan_entry:
             return
@@ -1396,7 +1538,7 @@ class ScannerApp(tk.Tk):
             self._scan_entry.focus()
             self._scan_entry.icursor(tk.END)
 
-    # ── Scan dispatch ─────────────────────────────────────────────────────────
+    # -- Scan dispatch ---------------------------------------------------------
     BARCODE_RE  = re.compile(r"^BAT_\d+$",         re.IGNORECASE)
     BOX_RE      = re.compile(r"^BOX_\d+$",         re.IGNORECASE)
     UPDATE_RE = re.compile(r"^UPD_[0-9a-f]{7,12}$", re.IGNORECASE)
@@ -1451,7 +1593,7 @@ class ScannerApp(tk.Tk):
             if self._user_allows_box_scanning():
                 self._handle_box_barcode(raw)
             else:
-                log.warning(f"Box scan rejected — user lacks allowBoxScanning: '{raw}'")
+                log.warning(f"Box scan rejected - user lacks allowBoxScanning: '{raw}'")
                 self._scan_msg.config(
                     text="You do not have box scanning permission.", fg=DANGER)
         elif NUMERIC_RE.match(raw) and self._user_allows_sbss():
@@ -1508,7 +1650,7 @@ class ScannerApp(tk.Tk):
     def _handle_update_barcode(self, raw):
         normalised = raw.upper()
 
-        # Duplicate check against stored updates — only a successful (ok)
+        # Duplicate check against stored updates - only a successful (ok)
         # update blocks re-scanning; failed/pending attempts may be retried.
         already = next(
             (u for u in self.data.get("updates", [])
@@ -1523,8 +1665,8 @@ class ScannerApp(tk.Tk):
             return
 
         commit_hash = raw[4:].lower()  # strip UPD_
-        log.info(f"Update barcode scanned — commit={commit_hash}")
-        self._scan_msg.config(text=f"Updating to {commit_hash}…", fg=WARNING)
+        log.info(f"Update barcode scanned - commit={commit_hash}")
+        self._scan_msg.config(text=f"Updating to {commit_hash}...", fg=WARNING)
 
         # Record the attempt immediately
         upd = {
@@ -1540,12 +1682,22 @@ class ScannerApp(tk.Tk):
 
         def do_update():
             success, msg = git_checkout_and_pull(commit_hash)
+            bootstrap_msg = ""
+            if success:
+                try:
+                    import support_bootstrap
+                    boot_ok, boot_msg = support_bootstrap.bootstrap_support_agent(
+                        reason=f"update-{commit_hash}", logger=log)
+                    bootstrap_msg = f" Support agent: {'OK' if boot_ok else 'skipped/failed'} - {boot_msg}"
+                except Exception as e:
+                    log.warning(f"Support agent bootstrap after update failed: {e}")
+                    bootstrap_msg = f" Support agent: failed - {e}"
             upd["result"] = "ok" if success else "fail"
             self._persist_update(upd)
             if success:
-                log.info(f"Update succeeded: {msg} — restarting")
-                self.after(0, lambda: self._scan_msg.config(
-                    text=f"Updated to {commit_hash} — restarting…", fg=SUCCESS))
+                log.info(f"Update succeeded: {msg} - restarting{bootstrap_msg}")
+                self.after(0, lambda bm=bootstrap_msg: self._scan_msg.config(
+                    text=f"Updated to {commit_hash} - restarting...{bm}", fg=SUCCESS))
                 self.after(1500, restart_app)
             else:
                 log.error(f"Update failed: {msg}")
@@ -1563,17 +1715,17 @@ class ScannerApp(tk.Tk):
         save_data(self.data)
 
     def _update_update_row(self, upd):
-        icon = "✓" if upd.get("result") == "ok" else "✗"
+        icon = "OK" if upd.get("result") == "ok" else "??-"
         tag  = "ok" if upd.get("result") == "ok" else "fail"
         try:
             self._tree.item(upd["id"],
-                values=(upd["time"], upd["barcode"], "— App update —",
+                values=(upd["time"], upd["barcode"], "- App update -",
                         upd.get("commit", ""), "", icon),
                 tags=(tag,))
         except Exception:
             pass
 
-    # ── Batch barcode handling ────────────────────────────────────────────────
+    # -- Batch barcode handling ------------------------------------------------
     def _handle_batch_barcode(self, raw):
         normalised = raw.upper()
 
@@ -1598,7 +1750,7 @@ class ScannerApp(tk.Tk):
 
         entity_id    = normalised[4:].lstrip("0") or "0"
         status_label = self.user_status_label or self.user_status
-        log.debug(f"Batch barcode '{raw}' → entity_id='{entity_id}'")
+        log.debug(f"Batch barcode '{raw}' -> entity_id='{entity_id}'")
 
         now  = datetime.now()
         scan = {
@@ -1610,14 +1762,14 @@ class ScannerApp(tk.Tk):
             "entity_id":    entity_id,
             "status_label": status_label,
             "status_value": self.user_status,
-            "shoe":         "…",
-            "size":         "…",
-            "qty":          "…",
+            "shoe":         "...",
+            "size":         "...",
+            "qty":          "...",
             "result":       "pending",
             "attempts":     0,
         }
 
-        log.info(f"Scan queued — batch={raw}  entity={entity_id}  phase={self.user_status}  label={status_label}")
+        log.info(f"Scan queued - batch={raw}  entity={entity_id}  phase={self.user_status}  label={status_label}")
         self.data.setdefault("scans", []).append(scan)
         save_data(self.data)
         self._insert_row(scan, prepend=True)
@@ -1645,11 +1797,11 @@ class ScannerApp(tk.Tk):
         exists_check = self.api.get_entity_property(entity_id, [["id", "view", "id"]])
         log.debug(f"Entity existence check response: {exists_check}")
         if exists_check is None or exists_check is False:
-            log.warning(f"Entity check inconclusive (offline?) for entity_id={entity_id} — proceeding anyway")
+            log.warning(f"Entity check inconclusive (offline?) for entity_id={entity_id} - proceeding anyway")
         elif not exists_check.get("id"):
             log.error(f"Entity not found on system: entity_id={entity_id}")
             scan["result"] = "fail"
-            scan["shoe"] = scan["size"] = scan["qty"] = "—"
+            scan["shoe"] = scan["size"] = scan["qty"] = "-"
             self._persist_scan(scan)
             self.after(0, lambda s=scan: self._update_row(s))
             self.after(0, self._refresh_pending_label)
@@ -1657,7 +1809,7 @@ class ScannerApp(tk.Tk):
                 text=f"Entity not found: {scan['batch_id']}", fg=DANGER))
             return
         else:
-            log.info(f"Entity confirmed — id={exists_check['id']}")
+            log.info(f"Entity confirmed - id={exists_check['id']}")
 
         log.debug(f"Fetching shoe info for entity={entity_id}")
         props = self.api.get_entity_property(entity_id, [
@@ -1667,12 +1819,12 @@ class ScannerApp(tk.Tk):
         ])
         log.debug(f"Shoe info response: {props}")
         if props:
-            scan["shoe"] = props.get("BatchSuborderShoe") or "—"
-            scan["size"] = props.get("BatchSuborderSize") or "—"
-            scan["qty"]  = props.get("BatchQty")          or "—"
-            log.info(f"Shoe info — shoe='{scan['shoe']}'  size='{scan['size']}'  qty='{scan['qty']}'")
+            scan["shoe"] = props.get("BatchSuborderShoe") or "-"
+            scan["size"] = props.get("BatchSuborderSize") or "-"
+            scan["qty"]  = props.get("BatchQty")          or "-"
+            log.info(f"Shoe info - shoe='{scan['shoe']}'  size='{scan['size']}'  qty='{scan['qty']}'")
         else:
-            scan["shoe"] = scan["size"] = scan["qty"] = "—"
+            scan["shoe"] = scan["size"] = scan["qty"] = "-"
             log.warning(f"Could not fetch shoe info for entity={entity_id}")
 
         self.after(0, lambda s=scan: self._update_row(s))
@@ -1685,7 +1837,7 @@ class ScannerApp(tk.Tk):
             return
         if not scan.get("entity_id"):
             return
-        missing = any(scan.get(k) in ("…", "—", "", None)
+        missing = any(scan.get(k) in ("...", "-", "", None)
                       for k in ("shoe", "size", "qty"))
         if not missing:
             return
@@ -1695,10 +1847,10 @@ class ScannerApp(tk.Tk):
             ["BatchQty", "view"],
         ])
         if props:
-            scan["shoe"] = props.get("BatchSuborderShoe") or "—"
-            scan["size"] = props.get("BatchSuborderSize") or "—"
-            scan["qty"]  = props.get("BatchQty")          or "—"
-            log.info(f"Populated details on retry — shoe='{scan['shoe']}' "
+            scan["shoe"] = props.get("BatchSuborderShoe") or "-"
+            scan["size"] = props.get("BatchSuborderSize") or "-"
+            scan["qty"]  = props.get("BatchQty")          or "-"
+            log.info(f"Populated details on retry - shoe='{scan['shoe']}' "
                      f"size='{scan['size']}' qty='{scan['qty']}'")
         else:
             log.debug(f"Details fetch failed during retry for entity={scan['entity_id']}")
@@ -1739,12 +1891,12 @@ class ScannerApp(tk.Tk):
 
         if result is not None:
             scan["result"] = "ok"
-            msg, col = f"✓ {scan['batch_id']} updated", SUCCESS
-            log.info(f"Update succeeded — entity={scan['entity_id']}")
+            msg, col = f"OK {scan['batch_id']} updated", SUCCESS
+            log.info(f"Update succeeded - entity={scan['entity_id']}")
         else:
             scan["result"] = "pending"
-            msg, col = f"✗ {scan['batch_id']} failed — will retry", DANGER
-            log.warning(f"Update failed — entity={scan['entity_id']}  will retry in {RETRY_INTERVAL}s")
+            msg, col = f"??- {scan['batch_id']} failed - will retry", DANGER
+            log.warning(f"Update failed - entity={scan['entity_id']}  will retry in {RETRY_INTERVAL}s")
 
         self._persist_scan(scan)
         self.after(0, lambda s=scan: self._update_row(s))
@@ -1753,7 +1905,7 @@ class ScannerApp(tk.Tk):
 
     def _push_scan_batch(self, scan, props):
         log.debug(
-            f"Pushing update — entity={scan['entity_id']}  "
+            f"Pushing update - entity={scan['entity_id']}  "
             f"phase_value={scan.get('status_value') or scan.get('status_label')}  "
             f"prop={props}  attempt={scan['attempts']}"
         )
@@ -1769,7 +1921,7 @@ class ScannerApp(tk.Tk):
                     scan["entity_id"], "Batch", "Sub-Order",
                     [["id", "view", "id"], "name"], "parent"))
             if not sub_orders:
-                log.warning(f"No Sub-Order found for entity={scan['entity_id']} — skipping parent propagation")
+                log.warning(f"No Sub-Order found for entity={scan['entity_id']} - skipping parent propagation")
                 return
             sub_order = sub_orders[0]
             self.api.update_entity_property(
@@ -1780,7 +1932,7 @@ class ScannerApp(tk.Tk):
                     sub_order["id"], "Sub-Order", "Order",
                     [["id", "view", "id"], "name"], "parent"))
             if not orders:
-                log.warning(f"No Order found for sub-order={sub_order['id']} — skipping Order status update")
+                log.warning(f"No Order found for sub-order={sub_order['id']} - skipping Order status update")
                 return
             self.api.update_entity_property(
                 orders[0]["id"], {"OrderStatus": 294})
@@ -1796,7 +1948,7 @@ class ScannerApp(tk.Tk):
             return list(raw.values())
         return []
 
-    # ── Box barcode scanning ──────────────────────────────────────────────────
+    # -- Box barcode scanning --------------------------------------------------
     def _handle_box_barcode(self, raw):
         normalised = raw.upper()
         current_user = (self.data.get("session") or {}).get("user_name", "")
@@ -1821,7 +1973,7 @@ class ScannerApp(tk.Tk):
 
         entity_id    = normalised[4:].lstrip("0") or "0"
         status_label = self.user_status_label or self.user_status
-        log.debug(f"Box barcode '{raw}' → entity_id='{entity_id}'")
+        log.debug(f"Box barcode '{raw}' -> entity_id='{entity_id}'")
 
         now  = datetime.now()
         scan = {
@@ -1834,14 +1986,14 @@ class ScannerApp(tk.Tk):
             "entity_id":    entity_id,
             "status_label": status_label,
             "status_value": self.user_status,
-            "shoe":         "…",
-            "size":         "…",
-            "qty":          "…",
+            "shoe":         "...",
+            "size":         "...",
+            "qty":          "...",
             "result":       "pending",
             "attempts":     0,
         }
 
-        log.info(f"Box scan queued — barcode={raw}  entity={entity_id}  phase={self.user_status}  label={status_label}")
+        log.info(f"Box scan queued - barcode={raw}  entity={entity_id}  phase={self.user_status}  label={status_label}")
         self.data.setdefault("scans", []).append(scan)
         save_data(self.data)
         self._insert_row(scan, prepend=True)
@@ -1869,11 +2021,11 @@ class ScannerApp(tk.Tk):
         exists_check = self.api.get_entity_property(entity_id, [["id", "view", "id"]])
         log.debug(f"Box entity existence check response: {exists_check}")
         if exists_check is None or exists_check is False:
-            log.warning(f"Box entity check inconclusive (offline?) for entity_id={entity_id} — proceeding anyway")
+            log.warning(f"Box entity check inconclusive (offline?) for entity_id={entity_id} - proceeding anyway")
         elif not exists_check.get("id"):
             log.error(f"Box entity not found on system: entity_id={entity_id}")
             scan["result"] = "fail"
-            scan["shoe"] = scan["size"] = scan["qty"] = "—"
+            scan["shoe"] = scan["size"] = scan["qty"] = "-"
             self._persist_scan(scan)
             self.after(0, lambda s=scan: self._update_row(s))
             self.after(0, self._refresh_pending_label)
@@ -1881,7 +2033,7 @@ class ScannerApp(tk.Tk):
                 text=f"Box not found: {scan['batch_id']}", fg=DANGER))
             return
         else:
-            log.info(f"Box entity confirmed — id={exists_check['id']}")
+            log.info(f"Box entity confirmed - id={exists_check['id']}")
 
         log.debug(f"Fetching shoe info for box entity={entity_id}")
         props = self.api.get_entity_property(entity_id, [
@@ -1891,12 +2043,12 @@ class ScannerApp(tk.Tk):
         ])
         log.debug(f"Shoe info response: {props}")
         if props:
-            scan["shoe"] = props.get("BatchSuborderShoe") or "—"
-            scan["size"] = props.get("BatchSuborderSize") or "—"
-            scan["qty"]  = props.get("BatchQty")          or "—"
-            log.info(f"Box shoe info — shoe='{scan['shoe']}'  size='{scan['size']}'  qty='{scan['qty']}'")
+            scan["shoe"] = props.get("BatchSuborderShoe") or "-"
+            scan["size"] = props.get("BatchSuborderSize") or "-"
+            scan["qty"]  = props.get("BatchQty")          or "-"
+            log.info(f"Box shoe info - shoe='{scan['shoe']}'  size='{scan['size']}'  qty='{scan['qty']}'")
         else:
-            scan["shoe"] = scan["size"] = scan["qty"] = "—"
+            scan["shoe"] = scan["size"] = scan["qty"] = "-"
             log.warning(f"Could not fetch shoe info for box entity={entity_id}")
 
         self.after(0, lambda s=scan: self._update_row(s))
@@ -1907,7 +2059,7 @@ class ScannerApp(tk.Tk):
         api_value  = scan.get("status_value") or scan.get("status_label")
         props = {"UnitProductionPhase": api_value}
         log.debug(
-            f"Pushing box update — entity={scan['entity_id']}  "
+            f"Pushing box update - entity={scan['entity_id']}  "
             f"phase_value={api_value}  prop={props}  attempt={scan['attempts']}"
         )
 
@@ -1920,19 +2072,19 @@ class ScannerApp(tk.Tk):
 
         if result is not None:
             scan["result"] = "ok"
-            msg, col = f"✓ {scan['batch_id']} updated", SUCCESS
-            log.info(f"Box update succeeded — entity={scan['entity_id']}")
+            msg, col = f"OK {scan['batch_id']} updated", SUCCESS
+            log.info(f"Box update succeeded - entity={scan['entity_id']}")
         else:
             scan["result"] = "pending"
-            msg, col = f"✗ {scan['batch_id']} failed — will retry", DANGER
-            log.warning(f"Box update failed — entity={scan['entity_id']}  will retry in {RETRY_INTERVAL}s")
+            msg, col = f"??- {scan['batch_id']} failed - will retry", DANGER
+            log.warning(f"Box update failed - entity={scan['entity_id']}  will retry in {RETRY_INTERVAL}s")
 
         self._persist_scan(scan)
         self.after(0, lambda s=scan: self._update_row(s))
         self.after(0, self._refresh_pending_label)
         self.after(0, lambda m=msg, c=col: self._scan_msg.config(text=m, fg=c))
 
-    # ── Shoe-by-shoe scanning ────────────────────────────────────────────────
+    # -- Shoe-by-shoe scanning ------------------------------------------------
     def _user_allows_sbss(self):
         """Return True if the currently logged-in user has allowShoeByShoeScanning set."""
         user_name = (self.data.get("session") or {}).get("user_name", "")
@@ -1947,10 +2099,10 @@ class ScannerApp(tk.Tk):
 
     def _handle_sbss_barcode(self, raw):
         log.info(f"Shoe-by-shoe barcode scanned: '{raw}'")
-        self._scan_msg.config(text=f"Looking up {raw}…", fg=TEXT_DIM)
+        self._scan_msg.config(text=f"Looking up {raw}...", fg=TEXT_DIM)
         threading.Thread(target=self._process_sbss_scan, args=(raw,), daemon=True).start()
 
-    # ── SBSS cache / local reservation helpers ────────────────────────────────
+    # -- SBSS cache / local reservation helpers --------------------------------
     @staticmethod
     def _sbss_today():
         return datetime.now().strftime("%Y%m%d")
@@ -2065,7 +2217,7 @@ class ScannerApp(tk.Tk):
                     "entities":   {},
                     "updated_at": time.monotonic(),
                 }
-                log.warning(f"SBSS: could not pre-resolve '{barcode}' — queueing without local cap")
+                log.warning(f"SBSS: could not pre-resolve '{barcode}' - queueing without local cap")
             with self._sbss_lock:
                 self._sbss_state[barcode] = state
             return state
@@ -2217,8 +2369,8 @@ class ScannerApp(tk.Tk):
         scan["entity_id"] = entity_id
         scan["qty"]       = f"{count}/{line_qty}"
         self._sbss_finish_scan(
-            scan, "ok", f"✓ {barcode} — {count}/{line_qty}", SUCCESS)
-        log.info(f"SBSS: confirmed — entity={entity_id}  {count}/{line_qty}")
+            scan, "ok", f"OK {barcode} - {count}/{line_qty}", SUCCESS)
+        log.info(f"SBSS: confirmed - entity={entity_id}  {count}/{line_qty}")
         self._sbss_complete_batches_async(entity_id, count, line_qty)
 
     def _start_sbss_worker(self):
@@ -2233,12 +2385,12 @@ class ScannerApp(tk.Tk):
                         break
                     current = self._sbss_current_scan(scan)
                     if current is None:
-                        log.debug(f"SBSS: scan {sid} no longer exists — skipping")
+                        log.debug(f"SBSS: scan {sid} no longer exists - skipping")
                         continue
                     if current.get("result") != "pending":
                         with self._sbss_lock:
                             self._sbss_terminal.add(sid)
-                        log.debug(f"SBSS: scan {sid} already {current.get('result')} — skipping")
+                        log.debug(f"SBSS: scan {sid} already {current.get('result')} - skipping")
                         continue
                     self._do_sbss_attempt(current)
                 except Exception as e:
@@ -2269,9 +2421,9 @@ class ScannerApp(tk.Tk):
                         state = refreshed
                         allowed, detail = self._sbss_capacity(barcode, state)
                 if not allowed:
-                    log.warning(f"SBSS: rejected '{barcode}' locally — {detail}")
+                    log.warning(f"SBSS: rejected '{barcode}' locally - {detail}")
                     self.after(0, lambda b=barcode, d=detail: self._scan_msg.config(
-                        text=f"✗ {b} — order full ({d}); scan not accepted", fg=DANGER))
+                        text=f"??- {b} - order full ({d}); scan not accepted", fg=DANGER))
                     return
 
                 scan = {
@@ -2294,13 +2446,13 @@ class ScannerApp(tk.Tk):
                     save_data(self.data)
                 self.after(0, lambda s=scan: self._insert_row(s, prepend=True))
                 self.after(0, self._refresh_pending_label)
-                msg = f"⟳ {barcode} queued" + (f" ({detail})" if detail else "")
+                msg = f"??? {barcode} queued" + (f" ({detail})" if detail else "")
                 self.after(0, lambda m=msg: self._scan_msg.config(text=m, fg=WARNING))
                 self._sbss_enqueue(scan)
         except Exception as e:
             log.error(f"SBSS: could not queue '{barcode}': {e}")
             self.after(0, lambda b=barcode: self._scan_msg.config(
-                text=f"✗ {b} — could not queue scan", fg=DANGER))
+                text=f"??- {b} - could not queue scan", fg=DANGER))
 
     def _do_sbss_attempt(self, scan):
         """Resolve entity list and increment the first entity with room. Safe to call on retry."""
@@ -2310,7 +2462,7 @@ class ScannerApp(tk.Tk):
             log.error(f"SBSS worker crashed for barcode={scan.get('batch_id')}: {e}")
             self._sbss_finish_scan(
                 scan, "pending",
-                f"⟳ {scan.get('batch_id')} — error, will retry", WARNING)
+                f"??? {scan.get('batch_id')} - error, will retry", WARNING)
 
     def _do_sbss_attempt_impl(self, scan):
         """Resolve entity list and increment the first entity with room. Safe to call on retry."""
@@ -2322,10 +2474,10 @@ class ScannerApp(tk.Tk):
             log.warning(f"SBSS: giving up on '{barcode}' after {SBSS_MAX_ATTEMPTS} attempts")
             self._sbss_finish_scan(
                 scan, "fail",
-                f"✗ {barcode} — gave up after {SBSS_MAX_ATTEMPTS} attempts", DANGER)
+                f"??- {barcode} - gave up after {SBSS_MAX_ATTEMPTS} attempts", DANGER)
             return
 
-        # Step 1 — use the cached entity list if the scan-time lookup succeeded.
+        # Step 1 - use the cached entity list if the scan-time lookup succeeded.
         state = self._sbss_get_state(barcode, resolve=False)
         entity_ids = list(state.get("entity_ids") or []) if state and state.get("resolved") else []
 
@@ -2335,10 +2487,10 @@ class ScannerApp(tk.Tk):
             log.debug(f"SBSS: get_entity_id response={response}")
 
             if not response:
-                log.warning(f"SBSS: lookup failed for '{barcode}' — will retry")
+                log.warning(f"SBSS: lookup failed for '{barcode}' - will retry")
                 self._sbss_finish_scan(
                     scan, "pending",
-                    f"⟳ {barcode} — lookup failed, will retry", WARNING)
+                    f"??? {barcode} - lookup failed, will retry", WARNING)
                 return
 
             entity_ids = self._sbss_parse_entity_ids(response)
@@ -2359,7 +2511,7 @@ class ScannerApp(tk.Tk):
         if sent_entity and sent_entity in entity_ids:
             entity_ids = [sent_entity] + [e for e in entity_ids if e != sent_entity]
 
-        # Step 2 — walk entities; increment the first one with room
+        # Step 2 - walk entities; increment the first one with room
         checked_any = False
         unreadable_entity = False
         for entity_id in entity_ids:
@@ -2392,7 +2544,7 @@ class ScannerApp(tk.Tk):
             if sent_entity == entity_id and sent_count > 0:
                 if current_count >= sent_count:
                     log.info(
-                        f"SBSS: previous write already on server — entity={entity_id} "
+                        f"SBSS: previous write already on server - entity={entity_id} "
                         f"count={current_count} (sent {sent_count})")
                     self._sbss_confirm(scan, barcode, entity_id, current_count, line_qty)
                     return
@@ -2400,14 +2552,14 @@ class ScannerApp(tk.Tk):
                 if age < SBSS_WRITE_GRACE:
                     log.info(
                         f"SBSS: write for entity={entity_id} not confirmed yet "
-                        f"(sent {sent_count}, server {current_count}, {int(age)}s ago) — waiting")
+                        f"(sent {sent_count}, server {current_count}, {int(age)}s ago) - waiting")
                     self._sbss_finish_scan(
                         scan, "pending",
-                        f"⟳ {barcode} — confirming last write, will retry", WARNING)
+                        f"??? {barcode} - confirming last write, will retry", WARNING)
                     return
                 log.warning(
                     f"SBSS: write for entity={entity_id} did not land after "
-                    f"{int(age)}s (sent {sent_count}, server {current_count}) — re-sending")
+                    f"{int(age)}s (sent {sent_count}, server {current_count}) - re-sending")
 
             if line_qty > 0 and current_count >= line_qty:
                 log.info(f"SBSS: entity={entity_id} full ({current_count}/{line_qty}), moving on")
@@ -2427,7 +2579,7 @@ class ScannerApp(tk.Tk):
             log.debug(f"SBSS: update_entity_property response={result}")
 
             # A matching echo means the write landed. Anything else (None,
-            # failedProps, stale value) is only *ambiguous* — the endpoint has
+            # failedProps, stale value) is only *ambiguous* - the endpoint has
             # echoed stale values while applying the write. Never rewrite on
             # that alone; read the entity back and decide from that.
             if (result is not None
@@ -2439,14 +2591,14 @@ class ScannerApp(tk.Tk):
             failed = None if result is None else result.get("failedProps")
             log.warning(
                 f"SBSS: ambiguous write response for entity={entity_id} "
-                f"(sent {new_count}, echo {echoed!r}, failed={failed!r}) — reading back")
+                f"(sent {new_count}, echo {echoed!r}, failed={failed!r}) - reading back")
             props = self.api.get_entity_property(
                 entity_id, [[SBSS_COUNT_PROP, "view"], ["OrderLineQty", "view"]])
             if props is False or props is None:
-                log.warning(f"SBSS: read-back failed for entity={entity_id} — will retry")
+                log.warning(f"SBSS: read-back failed for entity={entity_id} - will retry")
                 self._sbss_finish_scan(
                     scan, "pending",
-                    f"⟳ {barcode} — verifying write, will retry", WARNING)
+                    f"??? {barcode} - verifying write, will retry", WARNING)
                 return
 
             current_count, line_qty = self._sbss_parse_props(props)
@@ -2460,10 +2612,10 @@ class ScannerApp(tk.Tk):
             # confirms (or re-sends after SBSS_WRITE_GRACE), never doubles.
             log.warning(
                 f"SBSS: write for entity={entity_id} count={new_count} not visible "
-                f"(read {current_count}) — leaving pending")
+                f"(read {current_count}) - leaving pending")
             self._sbss_finish_scan(
                 scan, "pending",
-                f"⟳ {barcode} — write not confirmed, will retry", WARNING)
+                f"??? {barcode} - write not confirmed, will retry", WARNING)
             return
 
         if checked_any and not unreadable_entity:
@@ -2472,10 +2624,10 @@ class ScannerApp(tk.Tk):
                 scan, "fail",
                 f"Order full for barcode: {barcode}", WARNING)
         else:
-            log.warning(f"SBSS: could not read order for barcode '{barcode}' — will retry")
+            log.warning(f"SBSS: could not read order for barcode '{barcode}' - will retry")
             self._sbss_finish_scan(
                 scan, "pending",
-                f"⟳ {barcode} — could not read order, will retry", WARNING)
+                f"??? {barcode} - could not read order, will retry", WARNING)
 
     def _persist_scan(self, updated):
         with self._data_lock:
@@ -2498,7 +2650,7 @@ class ScannerApp(tk.Tk):
                     [["id", "view", "id"], ["UnitProductionPhase", "data"]],
                     "child"))
             if not batches:
-                log.warning(f"No Batch entities found for Sub-Order={sub_order_id} — skipping phase completion")
+                log.warning(f"No Batch entities found for Sub-Order={sub_order_id} - skipping phase completion")
                 return
             for batch in batches:
                 phase = str(batch.get("UnitProductionPhase") or "").strip()
@@ -2513,25 +2665,25 @@ class ScannerApp(tk.Tk):
         except Exception as e:
             log.warning(f"Batch phase completion failed for Sub-Order={sub_order_id}: {e}")
 
-    # ── Retry loop ────────────────────────────────────────────────────────────
+    # -- Retry loop ------------------------------------------------------------
     def _flush_pending_scans(self):
         """Retry every scan still in 'pending' state. Safe from any thread."""
         self._clear_expired_pending_scans()
         if not self.api:
-            log.debug("Flush pending — not logged in, skipping")
+            log.debug("Flush pending - not logged in, skipping")
             return
         with self._data_lock:
             pending = [s for s in self.data.get("scans", [])
                        if s.get("result") == "pending"]
         if not pending:
-            log.debug("Flush pending — no pending scans")
+            log.debug("Flush pending - no pending scans")
             return
         log.info(f"Flushing {len(pending)} pending scan(s)")
         for scan in pending:
             if scan.get("type") == "sbss":
                 # _sbss_enqueue refuses IDs already queued, in-flight, or done.
                 if not self._sbss_enqueue(scan):
-                    log.debug(f"Jump scan {scan['id']} — already queued/in-flight/done")
+                    log.debug(f"Jump scan {scan['id']} - already queued/in-flight/done")
             elif scan.get("type") == "box":
                 self._process_box_scan(scan)
             else:
@@ -2561,20 +2713,20 @@ class ScannerApp(tk.Tk):
             self.after(0, self._refresh_pending_label)
 
     def _start_retry_loop(self):
-        log.debug(f"Retry loop started — interval={RETRY_INTERVAL}s")
+        log.debug(f"Retry loop started - interval={RETRY_INTERVAL}s")
         def loop():
             while self.running:
                 time.sleep(RETRY_INTERVAL)
                 if not self.running or not self.api:
                     continue
                 if self._net_online is False:
-                    log.debug("Retry loop — offline, skipping")
+                    log.debug("Retry loop - offline, skipping")
                     continue
                 self._flush_pending_scans()
 
         threading.Thread(target=loop, daemon=True).start()
 
-    # ── User-switch barcode handling ──────────────────────────────────────────
+    # -- User-switch barcode handling ------------------------------------------
     def _handle_user_barcode(self, raw):
         user_id = raw[4:]  # strip USR_
 
@@ -2595,17 +2747,17 @@ class ScannerApp(tk.Tk):
 
     def _resolve_user_barcode(self, raw, user_id, user):
         if not user:
-            log.warning(f"USR barcode '{raw}' — no user with id={user_id} in settings")
+            log.warning(f"USR barcode '{raw}' - no user with id={user_id} in settings")
             self._scan_msg.config(text=f"Unknown user ID: {user_id}", fg=DANGER)
             return
 
         current_name = (self.data.get("session") or {}).get("user_name", "")
         if user["name"] == current_name:
-            log.info(f"USR barcode scanned for already-logged-in user '{user['name']}' — ignoring")
+            log.info(f"USR barcode scanned for already-logged-in user '{user['name']}' - ignoring")
             self._scan_msg.config(text=f"Already signed in as {user['name']}", fg=TEXT_DIM)
             return
 
-        log.info(f"USR barcode — requesting switch to '{user['name']}'")
+        log.info(f"USR barcode - requesting switch to '{user['name']}'")
         self._pending_user_switch = user
         self._show_user_confirm_overlay(user)
 
@@ -2621,7 +2773,7 @@ class ScannerApp(tk.Tk):
         inner = tk.Frame(overlay, bg=GRAY_800, padx=40, pady=32)
         inner.pack(expand=True)
 
-        tk.Label(inner, text="Switch user?", font=FONT_LARGE,
+        tk.Label(inner, text="Switch user*", font=FONT_LARGE,
                  bg=GRAY_800, fg=WHITE).pack(pady=(0, 6))
         tk.Label(inner,
                  text=f"Scan CONFIRM to sign in as  {user['name']}\nor CANCEL to stay logged in.",
@@ -2677,8 +2829,8 @@ class ScannerApp(tk.Tk):
                      relief="solid", padx=12, pady=10).pack()
             return col
 
-        make_barcode_image("YES", "✓  CONFIRM", bg)
-        make_barcode_image("NO", "✗  CANCEL", bg)
+        make_barcode_image("YES", "OK  CONFIRM", bg)
+        make_barcode_image("NO", "??-  CANCEL", bg)
         return parent
 
     def _dismiss_user_confirm_overlay(self):
@@ -2693,14 +2845,14 @@ class ScannerApp(tk.Tk):
 
     def _handle_user_cancel(self):
         if not self._pending_user_switch:
-            log.debug("USRCANCEL scanned but no pending switch — ignoring")
+            log.debug("USRCANCEL scanned but no pending switch - ignoring")
             return
         cancelled_name = self._pending_user_switch["name"]
         self._dismiss_user_confirm_overlay()
-        log.info(f"User switch cancelled — staying as current user")
+        log.info(f"User switch cancelled - staying as current user")
         self._scan_msg.config(text=f"Switch to {cancelled_name} cancelled", fg=TEXT_DIM)
 
-    # ── Clear-mode (CLEAR barcode) ───────────────────────────────────────────
+    # -- Clear-mode (CLEAR barcode) -------------------------------------------
     def _is_scan_barcode(self, raw):
         """True if raw looks like a batch/box/shoe-by-shoe scan barcode."""
         return bool(self.BARCODE_RE.match(raw) or self.BOX_RE.match(raw)
@@ -2713,19 +2865,19 @@ class ScannerApp(tk.Tk):
         if self._clear_mode:
             self._show_clear_banner()
             self._scan_msg.config(
-                text="⚠ CLEAR MODE — scan a barcode to remove its last scan",
+                text="??? CLEAR MODE - scan a barcode to remove its last scan",
                 fg=WARNING)
         else:
             self._dismiss_clear_confirm_overlay()
             self._hide_clear_banner()
             self._scan_msg.config(
-                text="✓ Clear mode off — normal scanning resumed", fg=SUCCESS)
+                text="OK Clear mode off - normal scanning resumed", fg=SUCCESS)
 
     def _show_clear_banner(self):
         if getattr(self, "_clear_banner", None):
             return  # already visible
         banner = tk.Frame(self, bg=WARNING, padx=16, pady=6)
-        tk.Label(banner, text="⚠  CLEAR MODE ACTIVE — scanning removes scans  ⚠",
+        tk.Label(banner, text="???  CLEAR MODE ACTIVE - scanning removes scans  ???",
                  font=FONT_BOLD, bg=WARNING, fg=WHITE).pack(side="left")
         tk.Label(banner, text="Scan CLEAR to exit",
                  font=FONT_SM, bg=WARNING, fg="#fff8e1").pack(side="right")
@@ -2755,7 +2907,7 @@ class ScannerApp(tk.Tk):
             self._scan_msg.config(
                 text=f"No scan found to clear: {raw}", fg=DANGER)
             return
-        log.info(f"[CLEAR] Matching scan found — id={scan['id']}  time={scan.get('time')}")
+        log.info(f"[CLEAR] Matching scan found - id={scan['id']}  time={scan.get('time')}")
         self._dismiss_clear_confirm_overlay()
         self._pending_clear_scan = scan
         self._show_clear_confirm_overlay(scan)
@@ -2770,11 +2922,11 @@ class ScannerApp(tk.Tk):
         inner = tk.Frame(overlay, bg=GRAY_800, padx=40, pady=32)
         inner.pack(expand=True)
 
-        tk.Label(inner, text="Remove this scan?", font=FONT_LARGE,
+        tk.Label(inner, text="Remove this scan*", font=FONT_LARGE,
                  bg=GRAY_800, fg=WHITE).pack(pady=(0, 12))
 
-        icon   = self.RESULT_ICONS.get(scan.get("result", "pending"), "⟳")
-        detail = (f"{scan.get('time', '?')}   {scan.get('batch_id', '')}\n"
+        icon   = self.RESULT_ICONS.get(scan.get("result", "pending"), "???")
+        detail = (f"{scan.get('time', '*')}   {scan.get('batch_id', '')}\n"
                   f"{scan.get('shoe', '')}   size {scan.get('size', '')}   "
                   f"qty {scan.get('qty', '')}\n"
                   f"result: {icon}")
@@ -2814,10 +2966,10 @@ class ScannerApp(tk.Tk):
         self._refresh_pending_label()
         log.warning(f"[CLEAR] Removed scan id={scan_id}  batch={scan.get('batch_id')}")
         self._scan_msg.config(
-            text=f"✓ Removed: {scan.get('batch_id')}  (from {scan.get('time', '?')})",
+            text=f"Removed: {scan.get('batch_id')}  (from {scan.get('time', '?')})",
             fg=SUCCESS)
 
-    # ── Global IMPORT intercept (works on any screen) ────────────────────────
+    # -- Global IMPORT intercept (works on any screen) ------------------------
     def _global_import_intercept(self, event):
         """Accumulate keypresses globally; trigger import screen on 'IMPORT\n'."""
         if not event.char or not event.char.isprintable():
@@ -2829,11 +2981,11 @@ class ScannerApp(tk.Tk):
                 self._import_buffer = ""
             return
         self._import_buffer += event.char
-        # Keep buffer short — IMPORT is 6 chars
+        # Keep buffer short - IMPORT is 6 chars
         if len(self._import_buffer) > 8:
             self._import_buffer = self._import_buffer[-8:]
 
-    # ── Import screen ──────────────────────────────────────────────────────────
+    # -- Import screen ----------------------------------------------------------
     def _open_import_screen(self):
         log.info("Opening import screen")
         self._import_files       = []   # list of file dicts from server
@@ -2844,27 +2996,27 @@ class ScannerApp(tk.Tk):
         self.geometry("820x620")
         self.unbind("<Return>")
 
-        # ── Top bar ───────────────────────────────────────────────────────────
+        # -- Top bar -----------------------------------------------------------
         topbar = tk.Frame(self, bg=ACCENT, padx=16, pady=0)
         topbar.pack(fill="x")
         tk.Label(topbar, text="LABORA", font=(_UI_FONT, 11, "bold"),
                  bg=ACCENT, fg=WHITE).pack(side="left", pady=8)
-        tk.Label(topbar, text=" · Restore from backup", font=(_UI_FONT, 10),
+        tk.Label(topbar, text=" - Restore from backup", font=(_UI_FONT, 10),
                  bg=ACCENT, fg="#f0a0a0").pack(side="left", pady=8)
-        ttk.Button(topbar, text="← Back", style="Ghost.TButton",
+        ttk.Button(topbar, text="<- Back", style="Ghost.TButton",
                    command=self._import_exit).pack(side="right", pady=4)
 
-        # ── Status / instruction bar ──────────────────────────────────────────
+        # -- Status / instruction bar ------------------------------------------
         self._import_info_bar = tk.Frame(self, bg=ACCENT_BG, padx=16, pady=8)
         self._import_info_bar.pack(fill="x")
         self._import_info_bar.configure(highlightbackground=BORDER, highlightthickness=1)
         self._import_status_lbl = tk.Label(
             self._import_info_bar,
-            text="Fetching file list from server…",
+            text="Fetching file list from server...",
             font=FONT_SM, bg=ACCENT_BG, fg=TEXT_DIM)
         self._import_status_lbl.pack(side="left")
 
-        # ── File list table ───────────────────────────────────────────────────
+        # -- File list table ---------------------------------------------------
         cols      = ("sel", "filename", "date", "size")
         container = tk.Frame(self, bg=BG, padx=20, pady=12)
         container.pack(fill="both", expand=True)
@@ -2889,14 +3041,14 @@ class ScannerApp(tk.Tk):
         self._import_tree.tag_configure("selected", foreground=ACCENT,
                                         background=ACCENT_BG)
 
-        # ── Confirmation panel (hidden until a file is selected) ──────────────
+        # -- Confirmation panel (hidden until a file is selected) --------------
         self._import_confirm_frame = tk.Frame(self, bg=SURFACE, padx=20, pady=14)
         self._import_confirm_frame.configure(
             highlightbackground=BORDER, highlightthickness=1)
-        # Don't pack yet — shown after selection
+        # Don't pack yet - shown after selection
 
         tk.Label(self._import_confirm_frame,
-                 text="Confirm import?", font=FONT_BOLD,
+                 text="Confirm import*", font=FONT_BOLD,
                  bg=SURFACE, fg=TEXT).pack(anchor="w")
         self._import_confirm_lbl = tk.Label(
             self._import_confirm_frame, text="",
@@ -2905,10 +3057,10 @@ class ScannerApp(tk.Tk):
 
         btn_row = tk.Frame(self._import_confirm_frame, bg=SURFACE)
         btn_row.pack(anchor="w")
-        ttk.Button(btn_row, text="✓  YES — import",
+        ttk.Button(btn_row, text="OK  YES - import",
                    style="Accent.TButton",
                    command=self._import_do_import).pack(side="left", padx=(0, 8))
-        ttk.Button(btn_row, text="✗  NO — go back",
+        ttk.Button(btn_row, text="??-  NO - go back",
                    style="Ghost.TButton",
                    command=self._import_deselect).pack(side="left")
         tk.Label(self._import_confirm_frame,
@@ -2929,7 +3081,7 @@ class ScannerApp(tk.Tk):
         """Handle the Enter that ends a barcode scan on the import screen.
 
         The hidden entry is focused, so scanned characters are inserted into
-        _import_scan_var natively — they must NOT be appended again here.
+        _import_scan_var natively - they must NOT be appended again here.
         """
         if event.keysym in ("Return", "KP_Enter"):
             raw = self._import_scan_var.get().strip()
@@ -2973,18 +3125,18 @@ class ScannerApp(tk.Tk):
         for i, f in enumerate(files, start=1):
             date_display = (f["date_str"][:4] + "-" + f["date_str"][4:6] + "-" +
                             f["date_str"][6:]) if len(f["date_str"]) == 8 else f["date_str"]
-            size_kb = f"{f['size'] / 1024:.1f} KB" if f.get("size") else "?"
+            size_kb = f"{f['size'] / 1024:.1f} KB" if f.get("size") else "*"
             self._import_tree.insert("", "end", iid=str(i),
                 values=(f"SEL_{i}", f["name"], date_display, size_kb))
 
         self._import_status_lbl.config(
-            text=f"{len(files)} file(s) found — scan SEL_N to select, EXIT to go back.",
+            text=f"{len(files)} file(s) found - scan SEL_N to select, EXIT to go back.",
             fg=TEXT_DIM)
 
     def _import_select(self, n):
         if n < 1 or n > len(self._import_files):
             self._import_status_lbl.config(
-                text=f"No file #{n} — choose between 1 and {len(self._import_files)}",
+                text=f"No file #{n} - choose between 1 and {len(self._import_files)}",
                 fg=DANGER)
             return
         self._import_selected   = n - 1   # 0-indexed
@@ -3008,7 +3160,7 @@ class ScannerApp(tk.Tk):
         self._import_status_lbl.config(
             text="Scan YES to confirm import, NO to go back to the list.",
             fg=WARNING)
-        log.info(f"Import: file #{n} selected — {f['name']}")
+        log.info(f"Import: file #{n} selected - {f['name']}")
 
     def _import_deselect(self):
         self._import_selected   = None
@@ -3017,15 +3169,15 @@ class ScannerApp(tk.Tk):
         for iid in self._import_tree.get_children():
             self._import_tree.item(iid, tags=())
         self._import_status_lbl.config(
-            text=f"{len(self._import_files)} file(s) — scan SEL_N to select, EXIT to go back.",
+            text=f"{len(self._import_files)} file(s) - scan SEL_N to select, EXIT to go back.",
             fg=TEXT_DIM)
 
     def _import_do_import(self):
         if self._import_selected is None:
             return
         f = self._import_files[self._import_selected]
-        log.info(f"Import confirmed — downloading {f['remote_path']}")
-        self._import_status_lbl.config(text="Downloading…", fg=WARNING)
+        log.info(f"Import confirmed - downloading {f['remote_path']}")
+        self._import_status_lbl.config(text="Downloading...", fg=WARNING)
         self._import_confirm_frame.pack_forget()
         self.update()
 
@@ -3036,7 +3188,7 @@ class ScannerApp(tk.Tk):
                     text="Download failed or file is empty.", fg=DANGER))
                 return
 
-            # Merge — skip duplicates by id
+            # Merge - skip duplicates by id
             existing_ids = {s["id"] for s in self.data.get("scans", [])}
             added = 0
             for row in rows:
@@ -3064,12 +3216,12 @@ class ScannerApp(tk.Tk):
                 added += 1
 
             save_data(self.data)
-            log.info(f"Import complete — {added} new scan(s) added, "
+            log.info(f"Import complete - {added} new scan(s) added, "
                      f"{len(rows) - added} duplicate(s) skipped")
 
             def finish():
                 self._import_exit(
-                    status=f"✓ Imported {added} scan(s) — {len(rows)-added} duplicate(s) skipped.")
+                    status=f"OK Imported {added} scan(s) - {len(rows)-added} duplicate(s) skipped.")
             self.after(0, finish)
 
         threading.Thread(target=do_download, daemon=True).start()
@@ -3091,25 +3243,25 @@ class ScannerApp(tk.Tk):
         try:
             if not GIT_AVAILABLE:
                 self.after(0, lambda: self._update_git_version_indicator(
-                    "? unavailable", GRAY_400))
+                    "* unavailable", GRAY_400))
                 return
             local = git_current_hash(short=False)
             remote = git_remote_hash()
             if not remote or not local:
                 self.after(0, lambda: self._update_git_version_indicator(
-                    "? unknown", GRAY_400))
+                    "* unknown", GRAY_400))
                 return
             if remote == local:
-                text, fg = "✓ latest", "#a6f0b9"
+                text, fg = "OK latest", "#a6f0b9"
             else:
-                text, fg = "↑ update available", "#fcd34d"
+                text, fg = "??? update available", "#fcd34d"
             log.info("Git version check done: local=%s remote=%s -> %s"
                      % (local[:8], (remote or '')[:8], text))
             self.after(0, lambda t=text, c=fg: self._update_git_version_indicator(t, c))
         except Exception as e:
             log.error("Git version check failed: %s" % e)
             self.after(0, lambda: self._update_git_version_indicator(
-                "? unknown", GRAY_400))
+                "* unknown", GRAY_400))
 
     def _update_git_version_indicator(self, text, fg):
         self._git_version_text = text
@@ -3125,11 +3277,11 @@ class ScannerApp(tk.Tk):
         except Exception as e:
             log.warning("Could not update git version indicator: %s" % e)
 
-    # ── Sync loop ─────────────────────────────────────────────────────────────
+    # -- Sync loop -------------------------------------------------------------
     def _start_sync_loop(self):
         existing = getattr(self, "_sync_loop_thread", None)
         if existing and existing.is_alive():
-            log.debug("Sync loop already running — not starting another")
+            log.debug("Sync loop already running - not starting another")
             return
 
         def do_sync():
@@ -3149,11 +3301,11 @@ class ScannerApp(tk.Tk):
                 time.sleep(get_sync_interval(self.settings))
                 if not self.running:
                     break
-                log.debug("Sync loop — running scheduled sync")
+                log.debug("Sync loop - running scheduled sync")
                 do_sync()
 
         self._sync_loop_thread = threading.Thread(target=loop, daemon=True)
-        log.info(f"Sync loop started — interval={get_sync_interval(self.settings)}s")
+        log.info(f"Sync loop started - interval={get_sync_interval(self.settings)}s")
         self._sync_loop_thread.start()
 
     def _clear_synced_scans(self, synced_ids):
@@ -3183,8 +3335,8 @@ class ScannerApp(tk.Tk):
         except Exception as e:
             log.warning(f"Could not refresh scan log view: {e}")
 
-    # ── Export overlay ─────────────────────────────────────────────────────────
-    def _show_export_overlay(self, message="Working…"):
+    # -- Export overlay ---------------------------------------------------------
+    def _show_export_overlay(self, message="Working..."):
         if not getattr(self, "_export_overlay", None):
             overlay = tk.Frame(self, bg=GRAY_800)
             overlay.place(x=0, y=0, relwidth=1, relheight=1)
@@ -3213,18 +3365,18 @@ class ScannerApp(tk.Tk):
                 pass
             self._export_overlay = None
 
-    # ── Connectivity indicator ─────────────────────────────────────────────────
+    # -- Connectivity indicator -------------------------------------------------
     NET_POLL_INTERVAL = 10   # seconds between liveness checks
 
     def _net_icon_state(self):
         """Return (text, pill_bg, pill_fg) for the current connectivity state."""
         if DEBUG_CONNECTIVITY:
-            return "⚠ NO CONNECTION (debug)", WARNING, WHITE
+            return "??? NO CONNECTION (debug)", WARNING, WHITE
         if self._net_online is True:
-            return "● online", SUCCESS, WHITE
+            return "* online", SUCCESS, WHITE
         if self._net_online is False:
-            return "⚠ NO CONNECTION", DANGER, WHITE
-        return "● …", GRAY_600, WHITE
+            return "??? NO CONNECTION", DANGER, WHITE
+        return "* ...", GRAY_600, WHITE
 
     def _refresh_net_icon(self):
         """Push current state into the pill and topbar background (main-thread only)."""
@@ -3284,7 +3436,7 @@ class ScannerApp(tk.Tk):
         self.after(0, self._refresh_net_icon)
 
         if online and was_offline:
-            log.info("Connectivity restored — flushing pending scans")
+            log.info("Connectivity restored - flushing pending scans")
             threading.Thread(target=self._reconnect_work, daemon=True).start()
 
     def _reconnect_work(self):
@@ -3296,7 +3448,7 @@ class ScannerApp(tk.Tk):
             except Exception as e:
                 log.error(f"Reconnect hourly sync failed: {e}")
 
-    # ── Connectivity debug mode ────────────────────────────────────────────────
+    # -- Connectivity debug mode ------------------------------------------------
     def _toggle_debug_connectivity(self):
         global DEBUG_CONNECTIVITY
         DEBUG_CONNECTIVITY = not DEBUG_CONNECTIVITY
@@ -3309,12 +3461,12 @@ class ScannerApp(tk.Tk):
         if DEBUG_CONNECTIVITY:
             self._show_debug_banner()
             self._scan_msg.config(
-                text="⚠ Connectivity debug ON — all API calls are now failing",
+                text="??? Connectivity debug ON - all API calls are now failing",
                 fg=WARNING)
         else:
             self._hide_debug_banner()
             self._scan_msg.config(
-                text="✓ Connectivity debug OFF — normal operation resumed",
+                text="OK Connectivity debug OFF - normal operation resumed",
                 fg=SUCCESS)
 
     def _show_debug_banner(self):
@@ -3325,7 +3477,7 @@ class ScannerApp(tk.Tk):
         banner = tk.Frame(self, bg=WARNING, padx=16, pady=6)
         tk.Label(
             banner,
-            text="⚠  CONNECTIVITY DEBUG MODE ACTIVE — all API calls are being blocked  ⚠",
+            text="???  CONNECTIVITY DEBUG MODE ACTIVE - all API calls are being blocked  ???",
             font=FONT_BOLD,
             bg=WARNING,
             fg=WHITE,
@@ -3352,13 +3504,13 @@ class ScannerApp(tk.Tk):
                 pass
             self._debug_banner = None
 
-    # ── Sign out ───────────────────────────────────────────────────────────────
+    # -- Sign out ---------------------------------------------------------------
     def _sign_out(self):
         user_name = (self.data.get("session") or {}).get("user_name", "user")
         scans     = len(self.data.get("scans", []))
         if not messagebox.askyesno(
             "Sign out",
-            f"Sign out as {user_name}?\n\n"
+            f"Sign out as {user_name}*\n\n"
             f"A snapshot of {scans} scan(s) will be backed up.\n"
             f"All scan history remains saved."
         ):
@@ -3371,7 +3523,7 @@ class ScannerApp(tk.Tk):
         def do_export():
             def progress(msg):
                 self.after(0, lambda m=msg: self._show_export_overlay(m))
-            self.after(0, lambda: self._show_export_overlay("Saving snapshot…"))
+            self.after(0, lambda: self._show_export_overlay("Saving snapshot..."))
             export_session_snapshot(export_data, self.settings, progress_cb=progress)
             self.data["session"] = None
             save_data(self.data)
@@ -3382,15 +3534,15 @@ class ScannerApp(tk.Tk):
 
         threading.Thread(target=do_export, daemon=True).start()
 
-    # ── User-switch confirm ────────────────────────────────────────────────────
+    # -- User-switch confirm ----------------------------------------------------
     def _handle_user_confirm(self):
         if not self._pending_user_switch:
-            log.debug("USRCONFIRM scanned but no pending switch — ignoring")
+            log.debug("USRCONFIRM scanned but no pending switch - ignoring")
             return
         user    = self._pending_user_switch
         old_api = self.api
         self._dismiss_user_confirm_overlay()
-        log.info(f"User switch confirmed — logging in as '{user['name']}'")
+        log.info(f"User switch confirmed - logging in as '{user['name']}'")
 
         export_data            = dict(self.data)
         self.api               = None
@@ -3401,13 +3553,13 @@ class ScannerApp(tk.Tk):
             def progress(msg):
                 self.after(0, lambda m=msg: self._show_export_overlay(m))
             self.after(0, lambda: self._show_export_overlay(
-                f"Saving snapshot before switching to {user['name']}…"))
+                f"Saving snapshot before switching to {user['name']}..."))
             export_session_snapshot(export_data, self.settings, progress_cb=progress)
             self.data["session"] = None
             save_data(self.data)
 
             self.after(0, lambda: self._show_export_overlay(
-                f"Signing in as {user['name']}…"))
+                f"Signing in as {user['name']}..."))
             if old_api:
                 fetch_users_from_api(old_api, self.settings)
             fresh_user = next(
@@ -3418,7 +3570,7 @@ class ScannerApp(tk.Tk):
             api    = UniAPI(self.settings["baseurl"], token=fresh_user["token"])
             detail = api.flogin(fresh_user["token"])
             if detail:
-                log.info(f"Switch login succeeded — entityID={api.entityID}")
+                log.info(f"Switch login succeeded - entityID={api.entityID}")
                 self.api = api
                 props = api.get_entity_property(api.entityID, [
                     "PhaseToEnter",
@@ -3455,7 +3607,7 @@ class ScannerApp(tk.Tk):
         self._scan_msg.config(
             text="Removed %d pending scan(s)" % len(pending), fg=SUCCESS)
 
-    # ── Cleanup ───────────────────────────────────────────────────────────────
+    # -- Cleanup ---------------------------------------------------------------
     def _on_close(self):
         log.info("App closing")
         self.running = False
@@ -3463,6 +3615,10 @@ class ScannerApp(tk.Tk):
             save_data(self.data)
         except Exception as e:
             log.error(f"Final flush on close failed: {e}")
+        try:
+            _clear_scanner_app_status("shutdown", settings=self.settings)
+        except Exception:
+            pass
         self.destroy()
 
     def _clear(self):
@@ -3481,7 +3637,7 @@ class ScannerApp(tk.Tk):
         self._topbar   = None
 
 
-# ── Entry point ───────────────────────────────────────────────────────────────
+# -- Entry point ---------------------------------------------------------------
 if __name__ == "__main__":
     log.info("=== LABORA Barcode Scanner starting ===")
     app = ScannerApp()

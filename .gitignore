@@ -4,6 +4,14 @@ settings.json
 launcher.log
 scanner.log
 scanner.log.*
+support_agent.log
+support_agent.log.*
+support_agent_status.json
+support_tray.log
+support_tray.log.*
+scanner_app_status.json
+.support_agent.lock
+.support_tray.lock
 .deps_installed
 backups/
 .idea/
