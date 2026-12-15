@@ -27,6 +27,7 @@ SUPPORT_STATUS_FILE = SCRIPT_DIR / "support_agent_status.json"
 SUPPORT_LOCK_FILE = SCRIPT_DIR / ".support_agent.lock"
 SUPPORT_TRAY_LOG_FILE = SCRIPT_DIR / "support_tray.log"
 SUPPORT_TRAY_LOCK_FILE = SCRIPT_DIR / ".support_tray.lock"
+SUPPORT_BOOTSTRAP_STATUS_FILE = SCRIPT_DIR / "support_bootstrap_status.json"
 SYNC_LOG_FILE = SCRIPT_DIR / "scanner_sync.log"
 SYNC_STATUS_FILE = SCRIPT_DIR / "scanner_sync_status.json"
 SYNC_LOCK_FILE = SCRIPT_DIR / ".scanner_sync.lock"
@@ -253,6 +254,7 @@ def list_allowed_files():
         ("support_agent.log", SCRIPT_DIR / "support_agent.log", False),
         ("support_agent_status.json", SCRIPT_DIR / "support_agent_status.json", False),
         ("support_tray.log", SCRIPT_DIR / "support_tray.log", False),
+        ("support_bootstrap_status.json", SCRIPT_DIR / "support_bootstrap_status.json", False),
         ("scanner_sync.log", SCRIPT_DIR / "scanner_sync.log", False),
         ("scanner_sync_status.json", SCRIPT_DIR / "scanner_sync_status.json", False),
         ("scanner_app_status.json", SCRIPT_DIR / "scanner_app_status.json", False),
@@ -317,6 +319,7 @@ def resolve_allowed_file(name: str):
         "support_agent.log": SCRIPT_DIR / "support_agent.log",
         "support_agent_status.json": SCRIPT_DIR / "support_agent_status.json",
         "support_tray.log": SCRIPT_DIR / "support_tray.log",
+        "support_bootstrap_status.json": SCRIPT_DIR / "support_bootstrap_status.json",
         "scanner_sync.log": SCRIPT_DIR / "scanner_sync.log",
         "scanner_sync_status.json": SCRIPT_DIR / "scanner_sync_status.json",
         "scanner_app_status.json": SCRIPT_DIR / "scanner_app_status.json",
@@ -446,6 +449,18 @@ def _pid_is_running(pid: int):
         return False
 
 
+def get_support_bootstrap_status():
+    """Last support bootstrap/dependency result, for remote diagnosis."""
+    try:
+        if SUPPORT_BOOTSTRAP_STATUS_FILE.exists():
+            data = json.loads(SUPPORT_BOOTSTRAP_STATUS_FILE.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+    except Exception:
+        pass
+    return {}
+
+
 def get_app_info(instance_id, agent_version=None):
     info = {
         "instance_id": instance_id,
@@ -462,6 +477,7 @@ def get_app_info(instance_id, agent_version=None):
     info.update(scanner_status)
     if scanner_status_ts:
         info["scanner_app_status_ts"] = scanner_status_ts
+    info["support_bootstrap"] = get_support_bootstrap_status()
     # The scanner app status file has its own `ts`; never let that overwrite
     # the support agent heartbeat timestamp.
     info["ts"] = utc_now()

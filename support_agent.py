@@ -43,6 +43,28 @@ def setup_logging():
 log = setup_logging()
 
 
+def _wait_for_mqtt(stop_event):
+    """Wait until paho-mqtt is importable (the tray may be installing it).
+
+    Returns the module, or None when the agent was asked to stop first.
+    """
+    global mqtt
+    if mqtt is not None:
+        return mqtt
+    log.error(f"paho-mqtt is not installed ({_MQTT_IMPORT_ERROR}); waiting for dependency install")
+    while not stop_event.wait(15):
+        import importlib
+        importlib.invalidate_caches()
+        try:
+            import paho.mqtt.client as candidate
+        except Exception:
+            continue
+        mqtt = candidate
+        log.info("paho-mqtt is now available")
+        return mqtt
+    return None
+
+
 def git_current_hash(short=True):
     git_exe = os.environ.get("LABORA_GIT", "git")
     try:
@@ -415,8 +437,9 @@ class SupportAgent:
         threading.Thread(target=self._handle_command, args=(cmd,), daemon=True).start()
 
     def run(self):
-        if mqtt is None:
-            raise SystemExit(f"paho-mqtt is not installed: {_MQTT_IMPORT_ERROR}")
+        if _wait_for_mqtt(self.stop_event) is None:
+            log.info("Support agent stopped while waiting for paho-mqtt")
+            return
         secrets = sc.load_secrets()
         cfg, err = sc.load_support_mqtt_config(secrets)
         if err:

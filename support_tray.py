@@ -10,26 +10,7 @@ from datetime import datetime, timezone
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
-import scanner_sync
-import support_bootstrap as bootstrap
 import support_common as sc
-
-try:
-    import pystray
-except Exception as exc:  # pragma: no cover - depends on optional install
-    pystray = None
-    _PYSTRAY_ERROR = exc
-else:
-    _PYSTRAY_ERROR = None
-
-try:
-    from PIL import Image, ImageDraw
-except Exception as exc:  # pragma: no cover - Pillow is normally installed
-    Image = None
-    ImageDraw = None
-    _PIL_ERROR = exc
-else:
-    _PIL_ERROR = None
 
 
 def setup_logging():
@@ -51,7 +32,38 @@ def setup_logging():
     return log
 
 
+# Logging is configured before the optional imports so that an import failure
+# on an unattended (pythonw) install is still recorded in support_tray.log.
 log = setup_logging()
+
+try:
+    import scanner_sync
+except Exception as exc:
+    scanner_sync = None
+    log.exception("Could not import scanner_sync: %s", exc)
+
+try:
+    import support_bootstrap as bootstrap
+except Exception as exc:
+    bootstrap = None
+    log.exception("Could not import support_bootstrap: %s", exc)
+
+try:
+    import pystray
+except Exception as exc:  # pragma: no cover - depends on optional install
+    pystray = None
+    _PYSTRAY_ERROR = exc
+else:
+    _PYSTRAY_ERROR = None
+
+try:
+    from PIL import Image, ImageDraw
+except Exception as exc:  # pragma: no cover - Pillow is normally installed
+    Image = None
+    ImageDraw = None
+    _PIL_ERROR = exc
+else:
+    _PIL_ERROR = None
 
 
 class TrayLock:
@@ -198,7 +210,7 @@ class TrayController:
         cfg, _err = sc.load_support_mqtt_config()
         enabled = cfg is not None
         st = _read_support_status()
-        pids = bootstrap.agent_pids()
+        pids = bootstrap.agent_pids() if bootstrap else []
         running = bool(pids)
         age = _parse_age(st.get("last_heartbeat") or st.get("ts"))
         connected = bool(
@@ -217,8 +229,11 @@ class TrayController:
             state = "offline"
 
         scanner = sc.get_scanner_app_status().get("scanner_app_running")
-        sync_config, sync_error = scanner_sync.load_config()
-        sync_pids = bootstrap.sync_worker_pids()
+        if scanner_sync is not None:
+            sync_config, sync_error = scanner_sync.load_config()
+        else:
+            sync_config, sync_error = None, "scanner_sync could not be imported"
+        sync_pids = bootstrap.sync_worker_pids() if bootstrap else []
         snapshot = {
             "state": state,
             "enabled": enabled,
@@ -354,6 +369,9 @@ class TrayController:
     def _on_sync_start(self, _icon, _item):
         try:
             self.sync_stop_requested = False
+            if scanner_sync is None:
+                self._notify("scanner_sync could not be imported", "Data sync unavailable")
+                return
             config, error = scanner_sync.load_config()
             if config is None:
                 self._notify(error, "Data sync unavailable")
@@ -426,6 +444,9 @@ class TrayController:
 
     # -- run loops -------------------------------------------------------------
     def _ensure_agent_running(self):
+        if bootstrap is None:
+            log.error("Support bootstrap unavailable - cannot start the agent")
+            return
         cfg, err = sc.load_support_mqtt_config()
         if cfg is None:
             log.info(f"Support agent will not start: {err}")
@@ -438,6 +459,9 @@ class TrayController:
         (log.info if ok else log.warning)(f"Initial support agent start: {ok} - {msg}")
 
     def _ensure_sync_worker_running(self):
+        if scanner_sync is None or bootstrap is None:
+            log.info("Data sync worker unavailable - scanner_sync or bootstrap not importable")
+            return
         config, error = scanner_sync.load_config()
         if config is None:
             log.info(f"Data sync worker will not start: {error}")
@@ -451,6 +475,8 @@ class TrayController:
 
     def _restart_sync_worker_if_needed(self, snapshot):
         sync = snapshot["sync"]
+        if bootstrap is None:
+            return
         if not sync["enabled"] or sync["running"] or self.sync_stop_requested:
             return
         now = time.monotonic()
@@ -487,6 +513,8 @@ class TrayController:
         )
 
     def _restart_agent_if_needed(self, snapshot):
+        if bootstrap is None:
+            return
         if not snapshot["enabled"] or snapshot["running"] or self.agent_stop_requested:
             return
         now = time.monotonic()
@@ -540,12 +568,16 @@ class TrayController:
         while not self.stop_event.wait(10):
             try:
                 cfg, err = sc.load_support_mqtt_config()
-                if cfg is not None and not self.agent_stop_requested and not bootstrap.is_agent_running():
+                if (bootstrap is not None and cfg is not None
+                        and not self.agent_stop_requested
+                        and not bootstrap.is_agent_running()):
                     ok, msg = bootstrap.start_agent_now()
                     (log.info if ok else log.warning)(f"Headless agent restart: {ok} - {msg}")
                 elif cfg is None:
                     log.debug(f"Support disabled: {err}")
 
+                if scanner_sync is None or bootstrap is None:
+                    continue
                 sync_cfg, sync_err = scanner_sync.load_config()
                 if sync_cfg is not None and not self.sync_stop_requested and not bootstrap.is_sync_worker_running():
                     ok, msg = bootstrap.start_sync_worker_now()
@@ -557,6 +589,9 @@ class TrayController:
 
 
 def main():
+    if bootstrap is None:
+        log.error("Support bootstrap could not be imported - supervisor cannot start")
+        return 1
     bootstrap._kill_stale_lock_if_safe(sc.SUPPORT_TRAY_LOCK_FILE)
     lock = TrayLock(sc.SUPPORT_TRAY_LOCK_FILE)
     if not lock.acquire():
@@ -565,6 +600,12 @@ def main():
 
     controller = TrayController()
     try:
+        # The tray starts at logon, independently of the scanner UI, so it must
+        # repair its own dependencies before launching the agent.
+        deps_ok, deps_msg = bootstrap.ensure_requirements_installed(logger=log)
+        (log.info if deps_ok else log.warning)(f"Support dependency check: {deps_msg}")
+        bootstrap.record_bootstrap_status(
+            deps_ok, deps_msg, reason="tray-startup", stage="dependencies")
         controller._ensure_agent_running()
         controller._ensure_sync_worker_running()
         if not controller.run():

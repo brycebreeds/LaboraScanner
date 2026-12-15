@@ -1,3 +1,4 @@
+import importlib.metadata
 import importlib.util
 import os
 import platform
@@ -31,6 +32,105 @@ def _pythonw_executable():
         if cand.exists():
             return str(cand)
     return str(exe)
+
+
+def _console_executable():
+    exe = Path(sys.executable)
+    if os.name == "nt" and exe.name.lower() == "pythonw.exe":
+        cand = exe.with_name("python.exe")
+        if cand.exists():
+            return str(cand)
+    return str(exe)
+
+
+def requirement_distribution_names():
+    """Return distribution names declared in requirements.txt (best effort)."""
+    req = sc.SCRIPT_DIR / "requirements.txt"
+    if not req.exists():
+        return []
+    try:
+        lines = req.read_text(encoding="utf-8").splitlines()
+    except Exception:
+        return []
+    names = []
+    for line in lines:
+        line = line.split("#", 1)[0].strip()
+        if not line or line.startswith("-"):
+            continue
+        m = re.match(r"^([A-Za-z0-9][A-Za-z0-9._-]*)", line)
+        if m:
+            names.append(m.group(1))
+    return names
+
+
+def install_requirements(logger=None):
+    """Run pip install -r requirements.txt. Returns (ok, message)."""
+    req = sc.SCRIPT_DIR / "requirements.txt"
+    if not req.exists():
+        return True, "requirements.txt not found - skipped"
+
+    cmd = [_console_executable(), "-m", "pip", "install", "-r", str(req),
+           "--disable-pip-version-check", "--no-input"]
+    if logger:
+        logger.info("Installing requirements")
+    try:
+        r = _run_hidden(cmd, cwd=str(sc.SCRIPT_DIR), capture_output=True,
+                        text=True, timeout=600)
+    except subprocess.TimeoutExpired:
+        msg = "pip install timed out after 600s"
+        if logger:
+            logger.error(msg)
+        return False, msg
+    except Exception as e:
+        if logger:
+            logger.error(f"pip install could not run: {e}")
+        return False, str(e)
+
+    if r.returncode != 0:
+        tail = (r.stderr or r.stdout or "").strip().splitlines()[-5:]
+        detail = " | ".join(tail) if tail else "unknown pip error"
+        if logger:
+            logger.error(f"pip install failed rc={r.returncode}: {detail}")
+        return False, detail
+    if logger:
+        logger.info("Requirements installed successfully")
+    return True, "requirements installed"
+
+
+def ensure_requirements_installed(logger=None):
+    """Install requirements only when a declared distribution is missing."""
+    names = requirement_distribution_names()
+    if not names:
+        return True, "no requirements to check"
+
+    missing = []
+    for name in names:
+        try:
+            importlib.metadata.distribution(name)
+        except Exception:
+            missing.append(name)
+
+    if not missing:
+        return True, "all requirements are installed"
+
+    if logger:
+        logger.warning(f"Missing Python package(s): {', '.join(missing)} - installing requirements")
+    return install_requirements(logger=logger)
+
+
+def record_bootstrap_status(ok, message, **extra):
+    """Persist the last bootstrap result for the support console."""
+    payload = {
+        "ts": sc.utc_now(),
+        "ok": bool(ok),
+        "message": str(message)[:1000],
+        "python": sys.executable,
+    }
+    payload.update(extra)
+    try:
+        sc.atomic_write_json(sc.SUPPORT_BOOTSTRAP_STATUS_FILE, payload)
+    except Exception:
+        pass
 
 
 def _startup_script_path():
@@ -319,6 +419,39 @@ def start_installed_agent():
     return start_supervisor_now()
 
 
+def _wait_for_supervisor(timeout=10.0):
+    """Return True when a supervisor process is present and survives briefly."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if supervisor_pids():
+            time.sleep(1.0)  # an immediately crashing tray must not count
+            return bool(supervisor_pids())
+        time.sleep(0.5)
+    return False
+
+
+def ensure_supervisor_started(logger=None):
+    """Start the tray supervisor and verify it is actually running.
+
+    After an update the supervisor must run the new code, so a silent start
+    failure (stale lock, crashed import) is retried once and reported.
+    """
+    ok, msg = start_installed_agent()
+    if ok and _wait_for_supervisor():
+        if logger:
+            logger.info("Support supervisor verified running")
+        return True, f"{msg} (verified)"
+
+    if logger:
+        logger.warning(f"Support supervisor not detected after start ({msg}) - retrying directly")
+    ok2, msg2 = start_supervisor_now()
+    if _wait_for_supervisor():
+        if logger:
+            logger.info("Support supervisor verified running after direct retry")
+        return True, f"{msg}; retry {msg2} (verified)"
+    return False, f"{msg}; retry {msg2} (supervisor not detected)"
+
+
 def install_startup_linux():
     # Best-effort user service (only if systemd user is available).
     systemctl = shutil.which("systemctl")
@@ -436,12 +569,14 @@ def bootstrap_support_agent(reason="manual", logger=None, stop_supervisor=True):
         msg = "support_mqtt not enabled; skipping support agent bootstrap"
         if logger:
             logger.info(msg)
+        record_bootstrap_status(False, msg, reason=reason, stage="disabled")
         return False, msg
 
     if not (sc.SCRIPT_DIR / AGENT_SCRIPT_NAME).exists():
         msg = f"{AGENT_SCRIPT_NAME} not found in {sc.SCRIPT_DIR}"
         if logger:
             logger.warning(msg)
+        record_bootstrap_status(False, msg, reason=reason, stage="missing_agent")
         return False, msg
 
     if logger:
@@ -479,12 +614,20 @@ def bootstrap_support_agent(reason="manual", logger=None, stop_supervisor=True):
     if logger:
         (logger.info if ok_install else logger.warning)(f"Support agent startup install: {install_msg}")
     if not ok_install:
-        ok_start, start_msg = start_supervisor_now()
+        ok_start, start_msg = ensure_supervisor_started(logger=logger)
         if logger:
             (logger.info if ok_start else logger.warning)(f"Support agent direct start fallback: {start_msg}")
+        record_bootstrap_status(
+            ok_start, f"startup install failed: {install_msg}; {start_msg}",
+            reason=reason, stage="start_fallback", startup_install=False,
+        )
         return ok_start, f"startup install failed: {install_msg}; {start_msg}"
 
-    ok_start, start_msg = start_installed_agent()
+    ok_start, start_msg = ensure_supervisor_started(logger=logger)
     if logger:
         (logger.info if ok_start else logger.warning)(f"Support agent start: {start_msg}")
+    record_bootstrap_status(
+        ok_start, f"{install_msg}; {start_msg}",
+        reason=reason, stage="started", startup_install=True,
+    )
     return ok_start, f"{install_msg}; {start_msg}"

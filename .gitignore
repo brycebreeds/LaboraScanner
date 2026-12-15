@@ -9,6 +9,7 @@ support_agent.log.*
 support_agent_status.json
 support_tray.log
 support_tray.log.*
+support_bootstrap_status.json
 scanner_sync.log
 scanner_sync.log.*
 scanner_sync_status.json

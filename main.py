@@ -8,7 +8,6 @@ import io
 import threading
 import time
 import re
-import importlib.metadata
 import queue
 import logging
 import subprocess
@@ -883,7 +882,8 @@ def git_checkout_and_pull(commit_hash):
             "scanner_data.json", "settings.json",
             ".instance_id", "launcher.log", ".deps_installed",
             "support_agent.log", "support_agent_status.json", "scanner_app_status.json",
-            "support_tray.log", ".support_agent.lock", ".support_tray.lock",
+            "support_tray.log", "support_bootstrap_status.json",
+            ".support_agent.lock", ".support_tray.lock",
             "scanner_data.db", "scanner_data.db-wal", "scanner_data.db-shm",
             "scanner_sync.log", "scanner_sync_status.json",
             ".scanner_sync.lock", ".scanner_sync_cycle.lock",
@@ -976,90 +976,18 @@ def sync_secrets_from_git(ref="HEAD"):
 
 
 def install_requirements():
-    """Install/refresh Python dependencies from requirements.txt after an update.
+    """Install/refresh Python dependencies from requirements.txt.
 
-    Returns (success: bool, message: str). Never raises: the caller logs the
-    result and still restarts, so a device cannot get stuck half-updated.
+    Delegates to support_bootstrap so the tray can run the same logic at logon.
     """
-    req = SCRIPT_DIR / "requirements.txt"
-    if not req.exists():
-        return True, "requirements.txt not found - skipped"
-
-    exe = sys.executable
-    # The GUI runs under pythonw.exe, which has no console; pip behaves better
-    # with the sibling console interpreter when it exists.
-    if os.name == "nt" and Path(exe).name.lower() == "pythonw.exe":
-        console = Path(exe).with_name("python.exe")
-        if console.exists():
-            exe = str(console)
-
-    cmd = [exe, "-m", "pip", "install", "-r", str(req),
-           "--disable-pip-version-check", "--no-input"]
-    log.info("Installing requirements after update")
-    try:
-        r = subprocess.run(
-            cmd, cwd=SCRIPT_DIR, capture_output=True, text=True, timeout=600,
-            **_hidden_subprocess_kwargs()
-        )
-    except subprocess.TimeoutExpired:
-        log.error("pip install timed out after 600s")
-        return False, "pip install timed out after 600s"
-    except Exception as e:
-        log.error(f"pip install could not run: {e}")
-        return False, str(e)
-
-    if r.returncode != 0:
-        tail = (r.stderr or r.stdout or "").strip().splitlines()[-5:]
-        detail = " | ".join(tail) if tail else "unknown pip error"
-        log.error(f"pip install failed rc={r.returncode}: {detail}")
-        return False, detail
-    log.info("Requirements installed successfully")
-    return True, "requirements installed"
-
-
-def _requirement_distribution_names():
-    """Return distribution names declared in requirements.txt (best effort)."""
-    req = SCRIPT_DIR / "requirements.txt"
-    if not req.exists():
-        return []
-    try:
-        lines = req.read_text(encoding="utf-8").splitlines()
-    except Exception:
-        return []
-    names = []
-    for line in lines:
-        line = line.split("#", 1)[0].strip()
-        if not line or line.startswith("-"):
-            continue
-        m = re.match(r"^([A-Za-z0-9][A-Za-z0-9._-]*)", line)
-        if m:
-            names.append(m.group(1))
-    return names
+    import support_bootstrap
+    return support_bootstrap.install_requirements(logger=log)
 
 
 def ensure_requirements_installed():
-    """Install requirements only when a declared distribution is missing.
-
-    This runs on startup, so the first launch of newly updated code can repair
-    dependencies that the previous version did not know about (for example a
-    newly added tray dependency).
-    """
-    names = _requirement_distribution_names()
-    if not names:
-        return True, "no requirements to check"
-
-    missing = []
-    for name in names:
-        try:
-            importlib.metadata.distribution(name)
-        except Exception:
-            missing.append(name)
-
-    if not missing:
-        return True, "all requirements are installed"
-
-    log.warning(f"Missing Python package(s): {', '.join(missing)} - installing requirements")
-    return install_requirements()
+    """Install requirements only when a declared distribution is missing."""
+    import support_bootstrap
+    return support_bootstrap.ensure_requirements_installed(logger=log)
 
 
 def restart_app():
@@ -1937,7 +1865,7 @@ class ScannerApp(tk.Tk):
                     import support_bootstrap
                     boot_ok, boot_msg = support_bootstrap.bootstrap_support_agent(
                         reason=f"update-{commit_hash}", logger=log)
-                    bootstrap_msg = f" Support agent: {'OK' if boot_ok else 'skipped/failed'} - {boot_msg}"
+                    bootstrap_msg = f" Support/tray: {'OK' if boot_ok else 'skipped/failed'} - {boot_msg}"
                 except Exception as e:
                     log.warning(f"Support agent bootstrap after update failed: {e}")
                     bootstrap_msg = f" Support agent: failed - {e}"
