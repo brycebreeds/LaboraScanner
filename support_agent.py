@@ -26,6 +26,22 @@ log = support_logging.setup_logging(
 )
 
 
+def _tls_ca_bundle(configured=None):
+    """CA bundle for WSS: explicit config first, then certifi.
+
+    Some Windows installs (embedded Python or an incomplete system store)
+    cannot verify the broker chain with the system CAs. requests already
+    depends on certifi, so reuse that bundle as the fallback.
+    """
+    if configured:
+        return configured
+    try:
+        import certifi
+        return certifi.where()
+    except Exception:
+        return None
+
+
 def _wait_for_mqtt(stop_event):
     """Wait until paho-mqtt is importable (the tray may be installing it).
 
@@ -448,10 +464,13 @@ class SupportAgent:
             client.username_pw_set(self.cfg.get("username"), self.cfg.get("password"))
 
         if self.cfg["scheme"] == "wss":
-            if self.cfg.get("ca_cert"):
-                client.tls_set(ca_certs=self.cfg["ca_cert"])  # type: ignore[arg-type]
+            ca_cert = _tls_ca_bundle(self.cfg.get("ca_cert"))
+            if ca_cert:
+                client.tls_set(ca_certs=ca_cert)  # type: ignore[arg-type]
+                log.info(f"TLS CA bundle: {ca_cert}")
             else:
                 client.tls_set()  # system CA
+                log.info("TLS CA bundle: system default")
             if self.cfg.get("tls_insecure"):
                 client.tls_insecure_set(True)
 
