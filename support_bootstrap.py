@@ -309,7 +309,7 @@ def stop_sync_worker_processes():
     return stopped
 
 
-def _spawn_detached(cmd):
+def _spawn_detached(cmd, output_path=None):
     creationflags = 0
     startupinfo = None
     if os.name == "nt":
@@ -318,21 +318,41 @@ def _spawn_detached(cmd):
         startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
     env = os.environ.copy()
     env.setdefault("LABORA_ROOT", str(sc.SCRIPT_DIR))
+
+    # Under pythonw there is no console, so an import-time traceback would be
+    # lost unless stdout/stderr are redirected to a file.
+    redirect = subprocess.DEVNULL
+    handle = None
+    if output_path:
+        try:
+            handle = open(output_path, "ab")
+            redirect = handle
+        except Exception:
+            handle = None
+
     try:
         subprocess.Popen(cmd, cwd=str(sc.SCRIPT_DIR), env=env,
+                         stdin=subprocess.DEVNULL, stdout=redirect, stderr=redirect,
                          creationflags=creationflags, startupinfo=startupinfo)
         return True, "started"
     except Exception as e:
         return False, str(e)
+    finally:
+        if handle is not None:
+            handle.close()
 
 
-def start_agent_now():
-    ok, msg = _spawn_detached(_agent_command())
+def start_agent_now(output_path=None):
+    if output_path is None:
+        output_path = sc.SUPPORT_AGENT_STDERR_FILE
+    ok, msg = _spawn_detached(_agent_command(), output_path=output_path)
     return ok, f"agent {msg}"
 
 
-def start_sync_worker_now():
-    ok, msg = _spawn_detached(_sync_command())
+def start_sync_worker_now(output_path=None):
+    if output_path is None:
+        output_path = sc.SUPPORT_SYNC_STDERR_FILE
+    ok, msg = _spawn_detached(_sync_command(), output_path=output_path)
     return ok, f"data sync worker {msg}"
 
 

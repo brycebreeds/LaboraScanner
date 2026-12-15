@@ -883,6 +883,7 @@ def git_checkout_and_pull(commit_hash):
             ".instance_id", "launcher.log", ".deps_installed",
             "support_agent.log", "support_agent_status.json", "scanner_app_status.json",
             "support_tray.log", "support_bootstrap_status.json",
+            "support_agent.stderr.log", "scanner_sync.stderr.log",
             ".support_agent.lock", ".support_tray.lock",
             "scanner_data.db", "scanner_data.db-wal", "scanner_data.db-shm",
             "scanner_sync.log", "scanner_sync_status.json",

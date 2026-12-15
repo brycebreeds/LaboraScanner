@@ -1,5 +1,4 @@
 import json
-import logging
 import os
 import signal
 import socket
@@ -7,9 +6,9 @@ import ssl
 import subprocess
 import threading
 import time
-from logging.handlers import RotatingFileHandler
 
 import support_common as sc
+import support_logging
 
 try:
     import paho.mqtt.client as mqtt
@@ -22,25 +21,9 @@ else:
 AGENT_VERSION = "1.0.0"
 
 
-def setup_logging():
-    log = logging.getLogger("support_agent")
-    log.setLevel(logging.INFO)
-    if log.handlers:
-        return log
-    fmt = logging.Formatter("%(asctime)s  %(levelname)-8s  %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
-    sh = logging.StreamHandler()
-    sh.setFormatter(fmt)
-    log.addHandler(sh)
-    try:
-        fh = RotatingFileHandler(sc.SUPPORT_LOG_FILE, maxBytes=2_000_000, backupCount=3, encoding="utf-8")
-        fh.setFormatter(fmt)
-        log.addHandler(fh)
-    except Exception as e:
-        log.warning(f"Could not open support_agent.log: {e}")
-    return log
-
-
-log = setup_logging()
+log = support_logging.setup_logging(
+    "support_agent", sc.SUPPORT_LOG_FILE, max_bytes=2_000_000, backup_count=3
+)
 
 
 def _wait_for_mqtt(stop_event):
@@ -443,7 +426,9 @@ class SupportAgent:
         secrets = sc.load_secrets()
         cfg, err = sc.load_support_mqtt_config(secrets)
         if err:
-            raise SystemExit(f"Support agent not configured: {err}")
+            log.error(f"Support agent not configured: {err}")
+            self._write_status(configured=False, online=False, last_error=f"not_configured: {err}")
+            return
         self.cfg = cfg
         self._write_status(configured=True, broker=self.cfg["broker_ws_url"], topic_prefix=self.cfg["topic_prefix"])
 
@@ -492,7 +477,18 @@ class SupportAgent:
             pass
 
         log.info(f"Starting support agent instance_id={self.instance_id} broker={self.cfg['broker_ws_url']}")
-        client.connect(self.cfg["host"], self.cfg["port"], keepalive=max(30, self.cfg["heartbeat_seconds"] * 2))
+        keepalive = max(30, self.cfg["heartbeat_seconds"] * 2)
+        while not self.stop_event.is_set():
+            try:
+                client.connect(self.cfg["host"], self.cfg["port"], keepalive=keepalive)
+                break
+            except Exception as e:
+                log.warning(f"MQTT connect failed: {e}; retrying in 15s")
+                self._write_status(connected=False, last_error=f"connect_failed: {e}")
+                if self.stop_event.wait(15):
+                    return
+        if self.stop_event.is_set():
+            return
         client.loop_start()
 
         next_heartbeat = 0
@@ -523,18 +519,39 @@ class SupportAgent:
             log.info("Support agent stopped")
 
 
+def _record_crash(exc):
+    """Merge the crash reason into the status file for the tray/console."""
+    try:
+        status = {}
+        if sc.SUPPORT_STATUS_FILE.exists():
+            status = json.loads(sc.SUPPORT_STATUS_FILE.read_text(encoding="utf-8"))
+            if not isinstance(status, dict):
+                status = {}
+        status["last_error"] = f"{type(exc).__name__}: {exc}"
+        status["last_error_ts"] = sc.utc_now()
+        sc.atomic_write_json(sc.SUPPORT_STATUS_FILE, status)
+    except Exception:
+        pass
+
+
 def main():
     lock = SingleInstanceLock(sc.SUPPORT_LOCK_FILE)
     if not lock.acquire():
-        print("Support agent is already running for this install directory.")
+        log.info("Support agent is already running for this install directory")
         return 0
     try:
         agent = SupportAgent()
         agent.run()
         return 0
+    except Exception as e:
+        log.exception("Support agent crashed")
+        _record_crash(e)
+        return 1
     finally:
         lock.release()
 
 
 if __name__ == "__main__":
+    support_logging.install_excepthooks(log)
+    support_logging.log_startup_context(log, "support_agent", AGENT_VERSION)
     raise SystemExit(main())

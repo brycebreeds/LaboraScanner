@@ -28,6 +28,8 @@ SUPPORT_LOCK_FILE = SCRIPT_DIR / ".support_agent.lock"
 SUPPORT_TRAY_LOG_FILE = SCRIPT_DIR / "support_tray.log"
 SUPPORT_TRAY_LOCK_FILE = SCRIPT_DIR / ".support_tray.lock"
 SUPPORT_BOOTSTRAP_STATUS_FILE = SCRIPT_DIR / "support_bootstrap_status.json"
+SUPPORT_AGENT_STDERR_FILE = SCRIPT_DIR / "support_agent.stderr.log"
+SUPPORT_SYNC_STDERR_FILE = SCRIPT_DIR / "scanner_sync.stderr.log"
 SYNC_LOG_FILE = SCRIPT_DIR / "scanner_sync.log"
 SYNC_STATUS_FILE = SCRIPT_DIR / "scanner_sync_status.json"
 SYNC_LOCK_FILE = SCRIPT_DIR / ".scanner_sync.lock"
@@ -254,6 +256,8 @@ def list_allowed_files():
         ("support_agent.log", SCRIPT_DIR / "support_agent.log", False),
         ("support_agent_status.json", SCRIPT_DIR / "support_agent_status.json", False),
         ("support_tray.log", SCRIPT_DIR / "support_tray.log", False),
+        ("support_agent.stderr.log", SCRIPT_DIR / "support_agent.stderr.log", False),
+        ("scanner_sync.stderr.log", SCRIPT_DIR / "scanner_sync.stderr.log", False),
         ("support_bootstrap_status.json", SCRIPT_DIR / "support_bootstrap_status.json", False),
         ("scanner_sync.log", SCRIPT_DIR / "scanner_sync.log", False),
         ("scanner_sync_status.json", SCRIPT_DIR / "scanner_sync_status.json", False),
@@ -319,6 +323,8 @@ def resolve_allowed_file(name: str):
         "support_agent.log": SCRIPT_DIR / "support_agent.log",
         "support_agent_status.json": SCRIPT_DIR / "support_agent_status.json",
         "support_tray.log": SCRIPT_DIR / "support_tray.log",
+        "support_agent.stderr.log": SCRIPT_DIR / "support_agent.stderr.log",
+        "scanner_sync.stderr.log": SCRIPT_DIR / "scanner_sync.stderr.log",
         "support_bootstrap_status.json": SCRIPT_DIR / "support_bootstrap_status.json",
         "scanner_sync.log": SCRIPT_DIR / "scanner_sync.log",
         "scanner_sync_status.json": SCRIPT_DIR / "scanner_sync_status.json",

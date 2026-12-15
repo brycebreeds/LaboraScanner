@@ -1,5 +1,4 @@
 import json
-import logging
 import os
 import platform
 import subprocess
@@ -7,34 +6,15 @@ import sys
 import threading
 import time
 from datetime import datetime, timezone
-from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 import support_common as sc
-
-
-def setup_logging():
-    log = logging.getLogger("support_tray")
-    log.setLevel(logging.INFO)
-    if log.handlers:
-        return log
-    fmt = logging.Formatter("%(asctime)s  %(levelname)-8s  %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
-    sh = logging.StreamHandler()
-    sh.setFormatter(fmt)
-    log.addHandler(sh)
-    try:
-        fh = RotatingFileHandler(sc.SUPPORT_TRAY_LOG_FILE, maxBytes=1_000_000,
-                                 backupCount=2, encoding="utf-8")
-        fh.setFormatter(fmt)
-        log.addHandler(fh)
-    except Exception as e:
-        log.warning(f"Could not open support_tray.log: {e}")
-    return log
+import support_logging
 
 
 # Logging is configured before the optional imports so that an import failure
 # on an unattended (pythonw) install is still recorded in support_tray.log.
-log = setup_logging()
+log = support_logging.setup_logging("support_tray", sc.SUPPORT_TRAY_LOG_FILE)
 
 try:
     import scanner_sync
@@ -322,6 +302,22 @@ class TrayController:
             return f"Data sync: running ({pending} pending)"
         return "Data sync: stopped"
 
+    def _bootstrap_text(self):
+        status = sc.get_support_bootstrap_status()
+        if not status:
+            return "Bootstrap: no result yet"
+        state = "OK" if status.get("ok") else "FAILED"
+        return f"Bootstrap: {state} - {status.get('stage') or '?'}"
+
+    def _last_error_text(self):
+        error = self._snapshot()["status"].get("last_error")
+        if not error:
+            return "Last error: none"
+        text = str(error).replace("\n", " ")
+        if len(text) > 80:
+            text = text[:77] + "..."
+        return f"Last error: {text}"
+
     # -- callbacks -------------------------------------------------------------
     def _on_start(self, _icon, _item):
         try:
@@ -436,6 +432,24 @@ class TrayController:
             log.warning(f"Open status failed: {msg}")
             self._notify(msg, "Open status failed")
 
+    def _open_log_file(self, path, label):
+        ok, msg = _open_path(path)
+        if not ok:
+            log.warning(f"Open {label} failed: {msg}")
+            self._notify(msg, f"Open {label} failed")
+
+    def _on_open_tray_log(self, _icon, _item):
+        self._open_log_file(sc.SUPPORT_TRAY_LOG_FILE, "tray log")
+
+    def _on_open_agent_stderr(self, _icon, _item):
+        self._open_log_file(sc.SUPPORT_AGENT_STDERR_FILE, "agent stderr log")
+
+    def _on_open_log_folder(self, _icon, _item):
+        ok, msg = _open_path(sc.SCRIPT_DIR)
+        if not ok:
+            log.warning(f"Open log folder failed: {msg}")
+            self._notify(msg, "Open log folder failed")
+
     def _on_quit(self, icon, _item):
         # Deliberately leave the support agent and data-sync worker running.
         log.info("Tray controller closed; support agent and data sync left running")
@@ -496,6 +510,8 @@ class TrayController:
             pystray.MenuItem(lambda _item: self._heartbeat_text(), None, enabled=False),
             pystray.MenuItem(lambda _item: self._instance_text(), None, enabled=False),
             pystray.MenuItem(lambda _item: self._sync_text(), None, enabled=False),
+            pystray.MenuItem(lambda _item: self._bootstrap_text(), None, enabled=False),
+            pystray.MenuItem(lambda _item: self._last_error_text(), None, enabled=False),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("Start agent", self._on_start),
             pystray.MenuItem("Stop agent", self._on_stop),
@@ -507,6 +523,9 @@ class TrayController:
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("Reinstall startup entry", self._on_reinstall),
             pystray.MenuItem("Open support log", self._on_open_log),
+            pystray.MenuItem("Open tray log", self._on_open_tray_log),
+            pystray.MenuItem("Open agent stderr log", self._on_open_agent_stderr),
+            pystray.MenuItem("Open log folder", self._on_open_log_folder),
             pystray.MenuItem("Open status file", self._on_open_status),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("Quit tray only (agent keeps running)", self._on_quit),
@@ -619,4 +638,6 @@ def main():
 
 
 if __name__ == "__main__":
+    support_logging.install_excepthooks(log)
+    support_logging.log_startup_context(log, "support_tray")
     sys.exit(main())

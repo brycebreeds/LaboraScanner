@@ -366,7 +366,14 @@ class ScannerStore:
             reader = csv.DictReader(handle)
             fieldnames = {(name or "").strip() for name in (reader.fieldnames or [])}
             if "id" not in fieldnames:
-                raise ValueError("CSV has no id column")
+                # Older session snapshots have no id, so rows cannot be
+                # de-duplicated safely against the database or server.
+                # Skipping is deliberate; retrying would never succeed.
+                log.warning(
+                    "Backup CSV skipped (no id column, cannot de-duplicate): %s",
+                    path.name,
+                )
+                return 0, 0, 0
             with self._transaction() as conn:
                 for row in reader:
                     scan = self._normalise_csv_row(row)
