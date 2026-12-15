@@ -1854,7 +1854,7 @@ class ScannerApp(tk.Tk):
     # -- Manual daily sync barcode ------------------------------------------------
     def _handle_run_daily_barcode(self):
         if self._sync_in_progress:
-            log.info("RUN_DAILY ignored - sync already in progress")
+            log.info("RUN_DAILY sync ignored - sync already in progress")
             self._scan_msg.config(text="Data sync already running...", fg=WARNING)
             return
 
